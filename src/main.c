@@ -452,6 +452,18 @@ typedef struct xpad_unit {
   uint8_t dbg_first_in;
   uint8_t dbg_err_count;
 
+  /* Deferred logging & MAC learning (processed in xpadd_thread, never in USBD callbacks) */
+  uint8_t pending_mac_learn;
+  uint8_t pending_mac[6];
+  uint8_t pending_first_log;
+  uint8_t first_dump_len;
+  uint8_t first_dump[16];
+  int32_t first_in_count;
+  uint8_t pending_in_err;
+  int32_t pending_in_err_code;
+  uint8_t pending_out_err;
+  int32_t pending_out_err_code;
+
   /* Switch Pro state: the output-report counter wraps 0x00..0x0F and must
      advance once per subcommand sent (SWITCH_PRO_PROTOCOL.md section 3).
      swpro_inited latches the mode/IMU/vibration enable sequence so it is
@@ -581,33 +593,44 @@ descriptor_table_t descriptor_table[] = {
   {USB_DESCRIPTOR_TYPE_ENDPOINT, get_endpoint_desc},
 };
 
-static CellUsbdLddOps xpad_ops = {
+static const CellUsbdLddOps xpad_ops = {
   0,
   xpad_probe,
   xpad_attach,
   xpad_detach
 };
 
-static CellUsbdLddOps xpadw_ops = {
+static const CellUsbdLddOps xpadw_ops = {
   0,
   xpadw_probe,
   xpadw_attach,
   xpadw_detach
 };
 
-static CellUsbdLddOps swpro_ops = {
+static const CellUsbdLddOps swpro_ops = {
   0,
   swpro_probe,
   swpro_attach,
   swpro_detach
 };
 
-static CellUsbdLddOps btd_ops = {
+static const CellUsbdLddOps btd_ops = {
   0,
   btd_probe,
   btd_attach,
   btd_detach
 };
+
+#define MAX_LDD_SLOTS 32
+
+typedef struct {
+  CellUsbdLddOps ops;
+  uint8_t active;
+  uint8_t *lddreg;
+} XPAD_LDD_SLOT_t;
+
+static XPAD_LDD_SLOT_t g_ldd_slots[MAX_LDD_SLOTS];
+static int32_t g_ldd_slot_count = 0;
 
 static XPAD_INFO_t btd_info[] = {
   {0x0BDA, 0xA729, "Realtek Bluetooth 5.3 Adapter"},
@@ -677,7 +700,7 @@ void *getNIDfunc(const char * vsh_module, uint32_t fnid, int32_t offset) {
   while (((uint32_t)*(uint32_t *)table) != 0) {
     uint32_t *export_stru_ptr = (uint32_t *)*(uint32_t *)table; // ptr to export stub, size 2C, "sys_io" usually... Exports:0000000000635BC0 stru_635BC0:    ExportStub_s <0x1C00, 1, 9, 0x39, 0, 0x2000000, aSys_io, ExportFNIDTa
     const char *lib_name_ptr =  (const char *)*(uint32_t *)((char *)export_stru_ptr + 0x10);
-    if(strncmp(vsh_module, lib_name_ptr, strlen(lib_name_ptr)) == 0) {
+    if (lib_name_ptr != NULL && strcmp(vsh_module, lib_name_ptr) == 0) {
       // we got the proper export struct
       uint32_t lib_fnid_ptr = *(uint32_t *)((char *)export_stru_ptr + 0x14);
       uint32_t lib_func_ptr = *(uint32_t *)((char *)export_stru_ptr + 0x18);
@@ -741,15 +764,18 @@ static char *append_hex8(char *dst, uint8_t v) {
 static char *append_int(char *dst, int32_t v) {
   char tmp[12];
   int32_t i = 0;
+  uint32_t uv;
 
   if (v < 0) {
     *dst++ = '-';
-    v = -v;
+    uv = (uint32_t)(-(int64_t)v);
+  } else {
+    uv = (uint32_t)v;
   }
   do {
-    tmp[i++] = (char)('0' + (v % 10));
-    v /= 10;
-  } while (v > 0);
+    tmp[i++] = (char)('0' + (uv % 10U));
+    uv /= 10U;
+  } while (uv > 0U);
   while (i > 0) {
     *dst++ = tmp[--i];
   }
@@ -1191,20 +1217,20 @@ static void _free(void *ptr) {
   }
 }
 
-static void block(sys_mutex_t mutex) {
-  int32_t r;
+static int32_t lock_safe(sys_mutex_t mutex) {
+  return sys_mutex_lock(mutex, 0);
+}
 
-  if ((r = sys_mutex_lock(mutex, 0)) != CELL_OK) {
-    sys_ppu_thread_exit(0);
-  }
+static int32_t unlock_safe(sys_mutex_t mutex) {
+  return sys_mutex_unlock(mutex);
+}
+
+static void block(sys_mutex_t mutex) {
+  (void)sys_mutex_lock(mutex, 0);
 }
 
 static void unblock(sys_mutex_t mutex) {
-  int32_t r;
-
-  if ((r = sys_mutex_unlock(mutex)) != CELL_OK) {
-    sys_ppu_thread_exit(0);
-  }
+  (void)sys_mutex_unlock(mutex);
 }
 
 // take a 'pending' reference for an async USBD request about to be
@@ -1212,81 +1238,157 @@ static void unblock(sys_mutex_t mutex) {
 static int32_t unit_submit_begin(XPAD_UNIT_t *unit) {
   int32_t ok = 0;
 
-  block(unit->rb_mutex);
+  if (lock_safe(unit->rb_mutex) != CELL_OK) {
+    return(0);
+  }
   if (!unit->closing) {
     unit->pending++;
     ok = 1;
   }
-  unblock(unit->rb_mutex);
+  (void)unlock_safe(unit->rb_mutex);
   return(ok);
 }
 
 // drop a 'pending' reference: after a completion callback is done with the
 // unit, or when submitting the request failed (no callback will fire)
 static void unit_submit_end(XPAD_UNIT_t *unit) {
-  block(unit->rb_mutex);
+  if (lock_safe(unit->rb_mutex) != CELL_OK) {
+    return;
+  }
   unit->pending--;
-  unblock(unit->rb_mutex);
+  (void)unlock_safe(unit->rb_mutex);
 }
 
 static void data_transfer_done(int32_t result, int32_t count, void *arg) {
   XPAD_UNIT_t *unit = (XPAD_UNIT_t *)arg;
   unsigned char *xpadbuf;
-  int32_t log_first = 0, log_err = 0;
-  uint16_t vid, pid;
 
-  block(unit->rb_mutex);
+  if (lock_safe(unit->rb_mutex) != CELL_OK) {
+    return;
+  }
   if (unit->closing) {
     unit->pending--;
-    unblock(unit->rb_mutex);
+    (void)unlock_safe(unit->rb_mutex);
     return;
   }
   if (result == CELL_OK) {
-    if (unit->xtype == XTYPE_SWITCH_PRO && count >= 10 && unit->data[0] == 0x81 && unit->data[1] == 0x01) {
-      btd_learn_controller_mac(&unit->data[4]);
+    if (unit->xtype == XTYPE_SWITCH_PRO && count >= 10 && unit->payload >= 10 &&
+        unit->data[0] == 0x81 && unit->data[1] == 0x01) {
+      memcpy(unit->pending_mac, &unit->data[4], 6);
+      unit->pending_mac_learn = 1;
     }
     if (!unit->dbg_first_in) {
+      int32_t max_dump = (unit->payload < 16) ? unit->payload : 16;
+      int32_t dump_len = (count < max_dump) ? count : max_dump;
+      if (dump_len < 0) {
+        dump_len = 0;
+      }
       unit->dbg_first_in = 1;
-      log_first = 1;
-      // LOG HEXDUMP (first report)
-      char hex[160], *h = hex;
-      for (int i=0; i<16; i++) h = append_hex8(h, unit->data[i]);
-      xlog_dev("FIRST INPUT REPORT (16 bytes) for", unit->vid, unit->pid, 0);
-      xlog(hex);
+      unit->first_dump_len = (uint8_t)dump_len;
+      if (dump_len > 0) {
+        memcpy(unit->first_dump, unit->data, (size_t)dump_len);
+      }
+      unit->first_in_count = count;
+      unit->pending_first_log = 1;
     }
   } else if (unit->dbg_err_count < 5) {
     // a failing or resetting device shows up here; cap the log lines so a
     // dying dongle cannot flood the log
     unit->dbg_err_count++;
-    log_err = 1;
+    unit->pending_in_err_code = result;
+    unit->pending_in_err = 1;
   }
   if (result == CELL_OK && unit->rblen < RINGBUF_SIZE) {
+    int32_t copy_len = count;
+    if (copy_len > unit->payload) {
+      copy_len = unit->payload;
+    }
+    if (copy_len > MAX_XPAD_DATA_LEN - 2) {
+      copy_len = MAX_XPAD_DATA_LEN - 2;
+    }
+    if (copy_len < 0) {
+      copy_len = 0;
+    }
     xpadbuf = &unit->ringbuf[unit->wp][0];
     xpadbuf[0] = (unsigned char)(++unit->tcount & 0xFF);
-    count = (count <= MAX_XPAD_DATA_LEN - 2) ? count : MAX_XPAD_DATA_LEN - 2;
-    if (count < 0) {
-      count = 0;
+    xpadbuf[1] = (unsigned char)(copy_len & 0xFF); // store the clamped size, readers copy exactly this many bytes
+    if (copy_len > 0) {
+      memcpy(&xpadbuf[2], unit->data, (size_t)copy_len);
     }
-    xpadbuf[1] = (unsigned char)(count & 0xFF); // store the clamped size, readers copy exactly this many bytes
-    memcpy(&xpadbuf[2], unit->data, count);
     if (++unit->wp >= RINGBUF_SIZE) {
       unit->wp = 0;
     }
     unit->rblen++;
   }
-  unblock(unit->rb_mutex);
-  vid = unit->vid;
-  pid = unit->pid;
+  (void)unlock_safe(unit->rb_mutex);
   data_transfer(unit); // resubmit (takes its own reference)
   unit_submit_end(unit); // this callback's reference
-  // log only after dropping the reference (file I/O can be slow and must
-  // not extend the window unit_free() waits on); the unit may be freed by
-  // now, hence the captured vid/pid locals
-  if (log_first) {
-    xlog_dev("first input report received from", vid, pid, count);
+}
+
+static void unit_flush_deferred_io(XPAD_UNIT_t *unit) {
+  uint8_t do_mac = 0, mac[6];
+  uint8_t do_first = 0, dump_len = 0, dump[16];
+  int32_t first_count = 0;
+  uint8_t do_in_err = 0, do_out_err = 0;
+  int32_t in_err_code = 0, out_err_code = 0;
+  uint16_t vid, pid;
+
+  if (unit == NULL) {
+    return;
   }
-  if (log_err) {
-    xlog_dev("input transfer error on", vid, pid, result);
+  if (lock_safe(unit->rb_mutex) != CELL_OK) {
+    return;
+  }
+  if (unit->pending_mac_learn) {
+    memcpy(mac, unit->pending_mac, 6);
+    unit->pending_mac_learn = 0;
+    do_mac = 1;
+  }
+  if (unit->pending_first_log) {
+    dump_len = unit->first_dump_len;
+    if (dump_len > 16) {
+      dump_len = 16;
+    }
+    if (dump_len > 0) {
+      memcpy(dump, unit->first_dump, dump_len);
+    }
+    first_count = unit->first_in_count;
+    unit->pending_first_log = 0;
+    do_first = 1;
+  }
+  if (unit->pending_in_err) {
+    in_err_code = unit->pending_in_err_code;
+    unit->pending_in_err = 0;
+    do_in_err = 1;
+  }
+  if (unit->pending_out_err) {
+    out_err_code = unit->pending_out_err_code;
+    unit->pending_out_err = 0;
+    do_out_err = 1;
+  }
+  vid = unit->vid;
+  pid = unit->pid;
+  (void)unlock_safe(unit->rb_mutex);
+
+  if (do_mac) {
+    btd_learn_controller_mac(mac);
+  }
+  if (do_first) {
+    char hex[160], *h = hex;
+    uint8_t i;
+    for (i = 0; i < dump_len; i++) {
+      h = append_hex8(h, dump[i]);
+    }
+    *h = '\0';
+    xlog_dev("FIRST INPUT REPORT (16 bytes) for", vid, pid, 0);
+    xlog(hex);
+    xlog_dev("first input report received from", vid, pid, first_count);
+  }
+  if (do_in_err) {
+    xlog_dev("input transfer error on", vid, pid, in_err_code);
+  }
+  if (do_out_err) {
+    xlog_dev("OUT transfer failed for", vid, pid, out_err_code);
   }
 }
 
@@ -2371,13 +2473,16 @@ void usb_done_cb(int32_t result, int32_t count, void *arg) {
   (void)count;
 
   // LED/rumble out-transfer finished; unit->out_data is free again
-  block(unit->rb_mutex);
-  if (result != CELL_OK) {
-    xlog_dev("OUT transfer failed for", unit->vid, unit->pid, result);
+  if (lock_safe(unit->rb_mutex) != CELL_OK) {
+    return;
+  }
+  if (result != CELL_OK && !unit->closing) {
+    unit->pending_out_err_code = result;
+    unit->pending_out_err = 1;
   }
   unit->out_busy = 0;
   unit->pending--;
-  unblock(unit->rb_mutex);
+  (void)unlock_safe(unit->rb_mutex);
 }
 
 // send an LED/rumble command; the payload is copied into unit->out_data
@@ -2394,22 +2499,25 @@ static int32_t write_xpad(XPAD_UNIT_t *unit, uint8_t *data, int32_t len) {
     xlog_code("write_xpad failed: len > XPAD_OUT_LEN", len);
     return(-1);
   }
-  block(unit->rb_mutex);
+  if (lock_safe(unit->rb_mutex) != CELL_OK) {
+    return(-1);
+  }
   if (unit->closing || unit->out_busy) {
     // a previous command is still in flight and owns out_data; commands
     // are rare (LED changes) and callers tolerate the occasional drop
-    unblock(unit->rb_mutex);
+    (void)unlock_safe(unit->rb_mutex);
     return(-1);
   }
   unit->out_busy = 1;
   unit->pending++;
   memcpy(unit->out_data, data, len);
-  unblock(unit->rb_mutex);
+  (void)unlock_safe(unit->rb_mutex);
   if ((r = cellUsbdInterruptTransfer(unit->o_pipe, unit->out_data, len, usb_done_cb, unit)) != CELL_OK) {
-    block(unit->rb_mutex);
-    unit->out_busy = 0;
-    unit->pending--;
-    unblock(unit->rb_mutex);
+    if (lock_safe(unit->rb_mutex) == CELL_OK) {
+      unit->out_busy = 0;
+      unit->pending--;
+      (void)unlock_safe(unit->rb_mutex);
+    }
     if (unit->dbg_err_count < 5) {
       unit->dbg_err_count++;
       xlog_dev("LED/rumble transfer submit failed for", unit->vid, unit->pid, r);
@@ -2699,10 +2807,12 @@ static int32_t xpad_attach(int32_t dev_id) {
     }
   } else {
     // no OUT endpoint descriptor found; try the classic addresses
-    ep_in->bEndpointAddress = 0x01; // XBox 360 controller out endpoint
-    if ((unit->o_pipe = cellUsbdOpenPipe(dev_id, ep_in)) < 0) {
-      ep_in->bEndpointAddress = 0x02; // It is 0x02 for some controllers
-      if ((unit->o_pipe = cellUsbdOpenPipe(dev_id, ep_in)) < 0) {
+    UsbEndpointDescriptor ep_out_tmp;
+    memcpy(&ep_out_tmp, ep_in, sizeof(UsbEndpointDescriptor));
+    ep_out_tmp.bEndpointAddress = 0x01; // XBox 360 controller out endpoint
+    if ((unit->o_pipe = cellUsbdOpenPipe(dev_id, &ep_out_tmp)) < 0) {
+      ep_out_tmp.bEndpointAddress = 0x02; // It is 0x02 for some controllers
+      if ((unit->o_pipe = cellUsbdOpenPipe(dev_id, &ep_out_tmp)) < 0) {
         xlog_code("attach failed: fallback OUT pipe open", unit->o_pipe);
         unit_release(unit);
         return(CELL_USBD_ATTACH_FAILED);
@@ -2977,10 +3087,14 @@ static int32_t get_endpoint_desc(int32_t dev_id, void *p) {
       unit_release(unit);
       return(CELL_USBD_ATTACH_FAILED);
     }
-    edesc->bEndpointAddress &= 0x0f; // XBox controller out endpoint, ex: 0x81 & 0x0f == 0x01
-    if ((unit->o_pipe = cellUsbdOpenPipe(dev_id, edesc)) < 0) {
-      unit_release(unit);
-      return(CELL_USBD_ATTACH_FAILED);
+    {
+      UsbEndpointDescriptor ep_out_tmp;
+      memcpy(&ep_out_tmp, edesc, sizeof(UsbEndpointDescriptor));
+      ep_out_tmp.bEndpointAddress &= 0x0f; // XBox controller out endpoint, ex: 0x81 & 0x0f == 0x01
+      if ((unit->o_pipe = cellUsbdOpenPipe(dev_id, &ep_out_tmp)) < 0) {
+        unit_release(unit);
+        return(CELL_USBD_ATTACH_FAILED);
+      }
     }
 
     // endpoint found; no pad slot or LDD pad is claimed yet - that only
@@ -4007,7 +4121,7 @@ void *btd_create_switch_unit(void) {
   block(xpad_mutex);
   if (register_ldd_controller(unit) != CELL_PAD_OK) {
     unblock(xpad_mutex);
-    unit_free(unit);
+    unit_release(unit);
     xlog("BTD: register_ldd_controller failed for virtual Switch Pro");
     return NULL;
   }
@@ -4041,23 +4155,26 @@ void btd_start_swpro_init(void *u) {
 void btd_push_report(void *u, const uint8_t *report, int32_t len) {
   XPAD_UNIT_t *unit = (XPAD_UNIT_t *)u;
   unsigned char *xpadbuf;
+  int32_t count;
   if (unit == NULL || report == NULL || len <= 0) return;
 
-  block(unit->rb_mutex);
+  if (lock_safe(unit->rb_mutex) != CELL_OK) {
+    return;
+  }
   if (unit->closing || unit->rblen >= RINGBUF_SIZE) {
-    unblock(unit->rb_mutex);
+    (void)unlock_safe(unit->rb_mutex);
     return;
   }
   xpadbuf = &unit->ringbuf[unit->wp][0];
   xpadbuf[0] = (unsigned char)(++unit->tcount & 0xFF);
-  int32_t count = (len <= MAX_XPAD_DATA_LEN - 2) ? len : MAX_XPAD_DATA_LEN - 2;
+  count = (len <= MAX_XPAD_DATA_LEN - 2) ? len : MAX_XPAD_DATA_LEN - 2;
   xpadbuf[1] = (unsigned char)(count & 0xFF);
   memcpy(&xpadbuf[2], report, count);
   if (++unit->wp >= RINGBUF_SIZE) {
     unit->wp = 0;
   }
   unit->rblen++;
-  unblock(unit->rb_mutex);
+  (void)unlock_safe(unit->rb_mutex);
 }
 
 static int32_t check_pad_status(void) {
@@ -4097,8 +4214,9 @@ static int32_t check_pad_status(void) {
 // describes still works through whoever registered it first). Any other
 // error is passed to the caller; CELL_USBD_ERROR_NOT_INITIALIZED means
 // "retry the pass later", everything else is fatal.
-static int32_t register_one(CellUsbdLddOps *ops, uint16_t vid, uint16_t pid, const char *name, uint8_t *lddreg) {
+static int32_t register_one(const CellUsbdLddOps *ops_template, uint16_t vid, uint16_t pid, const char *name, uint8_t *lddreg) {
   int32_t r;
+  XPAD_LDD_SLOT_t *slot;
 
   if (*lddreg) {
     return(CELL_OK); // registered by an earlier pass; passes are idempotent
@@ -4110,13 +4228,26 @@ static int32_t register_one(CellUsbdLddOps *ops, uint16_t vid, uint16_t pid, con
     reg_skipped_full++;
     return(CELL_OK);
   }
-  ops->name = name;
-  r = cellUsbdRegisterExtraLdd(ops, vid, pid);
+  if (g_ldd_slot_count >= MAX_LDD_SLOTS) {
+    reg_budget_full = 1;
+    reg_skipped_full++;
+    xlog_dev("LDD slot pool full, entry not registered", vid, pid, 0);
+    return(CELL_OK);
+  }
+  slot = &g_ldd_slots[g_ldd_slot_count];
+  memcpy(&slot->ops, ops_template, sizeof(CellUsbdLddOps));
+  slot->ops.name = name;
+  r = cellUsbdRegisterExtraLdd(&slot->ops, vid, pid);
   if (r == CELL_OK) {
+    slot->active = 1;
+    slot->lddreg = lddreg;
+    g_ldd_slot_count++;
     *lddreg = 1;
     xlog_dev("registered", vid, pid, 0);
     return(CELL_OK);
   }
+  slot->active = 0;
+  slot->lddreg = NULL;
   if (r == CELL_USBD_ERROR_LDD_ALREADY_REGISTERED) {
     reg_conflicts++;
     xlog_dev("skipped, LDD already registered", vid, pid, r);
@@ -4196,44 +4327,25 @@ static int32_t register_devices(void) {
 static void unregister_devices(void) {
   int32_t i;
 
-  for (i = 0; i < MAX_BTD_DEV_NUM; i++) {
-    if (btd_lddreg[i]) {
-      cellUsbdUnregisterExtraLdd(&btd_ops);
-      btd_lddreg[i] = 0;
-    }
-  }
-
-  for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
-    if (xpad_lddreg[i]) {
-      cellUsbdUnregisterExtraLdd(&xpad_ops);
-      xpad_lddreg[i] = 0;
-    }
-  }
-  for (i = 0; i < MAX_XPADW_DEV_NUM; i++) {
-    if (xpadw_lddreg[i]) {
-      cellUsbdUnregisterExtraLdd(&xpadw_ops);
-      xpadw_lddreg[i] = 0;
-    }
-  }
-  for (i = 0; i < MAX_SWITCH_DEV_NUM; i++) {
-    if (switch_lddreg[i]) {
-      cellUsbdUnregisterExtraLdd(&swpro_ops);
-      switch_lddreg[i] = 0;
-    }
-  }
-  for (i = 0; i < extra_count; i++) {
-    if (extra_lddreg[i]) {
-      if (extra_info[i].xtype == XTYPE_XBOX360W) {
-        cellUsbdUnregisterExtraLdd(&xpadw_ops);
-      } else if (extra_info[i].xtype == XTYPE_SWITCH_PRO) {
-        cellUsbdUnregisterExtraLdd(&swpro_ops);
-      } else if (extra_info[i].xtype == XTYPE_BTD) {
-        cellUsbdUnregisterExtraLdd(&btd_ops);
-      } else {
-        cellUsbdUnregisterExtraLdd(&xpad_ops);
+  for (i = g_ldd_slot_count - 1; i >= 0; i--) {
+    if (g_ldd_slots[i].active) {
+      cellUsbdUnregisterExtraLdd(&g_ldd_slots[i].ops);
+      if (g_ldd_slots[i].lddreg != NULL) {
+        *g_ldd_slots[i].lddreg = 0;
       }
-      extra_lddreg[i] = 0;
+      g_ldd_slots[i].active = 0;
+      g_ldd_slots[i].lddreg = NULL;
     }
+  }
+  g_ldd_slot_count = 0;
+}
+
+static void sleep_interruptible_sec(int32_t seconds) {
+  int32_t ticks = seconds * 10;
+  int32_t i;
+
+  for (i = 0; i < ticks && !stop_requested; i++) {
+    sys_timer_usleep(100000);
   }
 }
 
@@ -4271,12 +4383,19 @@ static int32_t init_usb(void) {
   // callbacks for connected controllers start firing mid-pass, as soon as
   // their own VID/PID is registered.
   for (attempt = 0; ; attempt++) {
+    if (stop_requested) {
+      r = CELL_USBD_ERROR_NOT_INITIALIZED;
+      break;
+    }
     r = register_devices();
     if (r != CELL_USBD_ERROR_NOT_INITIALIZED || attempt >= USB_INIT_RETRIES) {
       break;
     }
     xlog_code("init_usb: USBD not ready, retrying in 3s", r);
-    sys_timer_sleep(USB_INIT_RETRY_DELAY_SEC);
+    sleep_interruptible_sec(USB_INIT_RETRY_DELAY_SEC);
+    if (stop_requested) {
+      break;
+    }
   }
   if (r != CELL_OK) {
     // roll back: earlier entries may have registered - and a controller may
@@ -4285,6 +4404,7 @@ static int32_t init_usb(void) {
     xpad_detach_all();
     xpadw_detach_all();
     swpro_detach_all();
+    btd_detach_all();
     unregister_devices();
     sys_mutex_destroy(xpad_mutex);
     return(r);
@@ -4401,7 +4521,10 @@ static void xpadd_thread(uint64_t arg) {
   // boot can need longer), so init_usb() additionally retries registration
   // while USBD reports not-initialized.
   xlog("plugin thread started, waiting 10s for boot to settle");
-  sys_timer_sleep(10);
+  sleep_interruptible_sec(10);
+  if (stop_requested) {
+    sys_ppu_thread_exit(0);
+  }
 
   xlog("starting USB init");
   r = init_usb();
@@ -4495,6 +4618,7 @@ static void xpadd_thread(uint64_t arg) {
     block(xpad_mutex);
     for (i = 0; i < MAX_UNIT_NUM; i++) {
       if ((unit = XPAD.units[i]) != NULL) {
+        unit_flush_deferred_io(unit);
         if (unit->xtype == XTYPE_SWITCH_PRO) {
             process_swpro_init(unit);
             if (unit->is_bt && unit->swpro_state == SWPRO_STATE_DONE) {
@@ -4623,6 +4747,10 @@ static void xpadd_stop_thread(uint64_t arg) {
   }
   show_msg((char *)"XPAD Unloaded!");
   g_active_game_pid = 0;
+  if (log_ok) {
+    log_ok = 0;
+    sys_mutex_destroy(log_mutex);
+  }
   sys_ppu_thread_exit(0);
 }
 
