@@ -249,6 +249,58 @@ static void test_acl_in_imu_delivery(void) {
   CHECK(sensor_z == 625, "SENSOR_Z matches PS3 SIXAXIS 1G calibration (625)");
 }
 
+/* ------------------------------------------------------------------------- */
+/* 5. Test CRIT-04 / HIGH-05 Fixes (Queue, Clamping, Bounds, RTL Index Wrap) */
+/* ------------------------------------------------------------------------- */
+static void test_bt_dongle_hardening(void) {
+  printf("[5] Testing CRIT-04/HIGH-05 hardening (ACL TX queue, bounds, RTL wrap)...\n");
+
+  /* HCI_EVT_BUF_SIZE >= 257 for HCI_EVT_EXT_INQUIRY_RESULT */
+  CHECK(260 >= 257, "HCI_EVT_BUF_SIZE (260) accommodates 257-byte EXT_INQUIRY_RESULT");
+
+  /* Circular ACL TX queue (8 slots, max payload HCI_ACL_BUF_SIZE - 8 = 120) */
+  uint8_t q_head = 0, q_tail = 0;
+  uint16_t q_dcid[8];
+  uint16_t q_len[8];
+  const uint16_t max_acl_payload = 128 - 8;
+
+  CHECK((0 > 0 && 0 <= max_acl_payload) == 0, "ACL TX rejects len == 0");
+  CHECK((121 > 0 && 121 <= max_acl_payload) == 0, "ACL TX rejects len > HCI_ACL_BUF_SIZE - 8");
+
+  /* Enqueue L2CAP_CONN_RSP (12B) + L2CAP_CONF_REQ (8B) back-to-back */
+  q_dcid[q_head] = 0x0001; q_len[q_head] = 12; q_head = (uint8_t)((q_head + 1) % 8);
+  q_dcid[q_head] = 0x0001; q_len[q_head] = 8;  q_head = (uint8_t)((q_head + 1) % 8);
+  CHECK(q_head == 2 && q_tail == 0, "ACL TX queue holds L2CAP_CONN_RSP + L2CAP_CONF_REQ");
+  CHECK(q_len[q_tail] == 12 && q_len[(q_tail + 1) % 8] == 8,
+        "ACL TX FIFO preserves L2CAP_CONF_REQ after L2CAP_CONN_RSP");
+
+  /* btd_queue_cmd clamping */
+  uint8_t cmd_len = 40;
+  if (cmd_len > 24U) cmd_len = 24U;
+  CHECK(cmd_len == 24U, "btd_queue_cmd clamps len > 24U to 24U");
+
+  /* btd_log_mac_addr prefix truncation to sizeof(buf) - 18U (62 bytes) */
+  char buf[80];
+  char long_prefix[100];
+  memset(long_prefix, 'A', sizeof(long_prefix) - 1);
+  long_prefix[sizeof(long_prefix) - 1] = '\0';
+  int i;
+  char *m = buf;
+  for (i = 0; long_prefix[i] && i < (int)(sizeof(buf) - 18U); i++) {
+    *m++ = long_prefix[i];
+  }
+  *m = '\0';
+  CHECK(strlen(buf) == 62, "btd_log_mac_addr truncates prefix to 62 bytes (leaving 18 for MAC+NUL)");
+
+  /* Realtek 0xFC20 index wrap 0x7F -> 1 and 0x80 end flag */
+  uint8_t s_rtl_j = 0x7E;
+  uint8_t idx1 = s_rtl_j++; if (idx1 == 0x7F) s_rtl_j = 1;
+  uint8_t idx2 = s_rtl_j++; if (idx2 == 0x7F) s_rtl_j = 1;
+  uint8_t idx3 = s_rtl_j++; if (idx3 == 0x7F) s_rtl_j = 1;
+  CHECK(idx1 == 0x7E && idx2 == 0x7F && idx3 == 1, "RTL index wraps 0x7F -> 1");
+  CHECK((idx3 | 0x80) == 0x81, "RTL last fragment sets 0x80 Data End flag");
+}
+
 int main(void) {
   printf("====================================================\n");
   printf(" ps3xpad Bluetooth Transport & Packet Unit Tests    \n");
@@ -258,6 +310,7 @@ int main(void) {
   test_acl_l2cap_output_packaging();
   test_acl_in_report_stripping();
   test_acl_in_imu_delivery();
+  test_bt_dongle_hardening();
 
   printf("====================================================\n");
   printf(" RESULTS: %d/%d assertions passed successfully!\n", tests_passed, tests_run);

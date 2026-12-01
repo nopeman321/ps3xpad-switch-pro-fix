@@ -21,7 +21,7 @@
 
 /* Packet Maximum Buffer Sizes */
 #define HCI_CMD_BUF_SIZE                     300
-#define HCI_EVT_BUF_SIZE                     64
+#define HCI_EVT_BUF_SIZE                     260
 #define HCI_ACL_BUF_SIZE                     128
 
 /* HCI Opcodes (OGF << 10 | OCF) */
