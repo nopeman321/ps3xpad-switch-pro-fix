@@ -16,8 +16,8 @@ tests/test_hen_integration.exe
 *.sym
 *.prx
 *.sprx
-!xpad.sprx
-!game/xpad_game.sprx
+*.self
+src/temp_write.c
 
 # Debug logs
 *.log

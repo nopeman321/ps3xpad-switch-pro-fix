@@ -72,73 +72,59 @@ This is used when the controller only needs a rumble update without changing any
 
 ## 5. Input Reports
 
-### Report 0x30 — Full Mode + IMU (54 bytes)
+### Report 0x30 — Full Mode + IMU (49 bytes BT / 64 bytes USB)
 
 | Byte(s) | Field |
 |---------|-------|
 | 0 | Report ID = `0x30` |
-| 1–2 | Global counter (same as output) |
-| 3–12 | Buttons (10 bytes, one byte per button) |
+| 1 | Timer / packet counter (`0x00`–`0xFF`) |
+| 2 | Battery level (upper nibble) + connection info (lower nibble) |
+| 3–5 | Buttons — 3 packed bitfield bytes (right `[3]`, shared `[4]`, left `[5]`) |
+| 6–11 | Sticks — packed 12-bit unsigned (`LX/LY` in `6..8`, `RX/RY` in `9..11`) |
+| 12 | Vibrator input report / rumble ack byte |
 | 13–48 | IMU data — **3 frames of IMU**, each 12 bytes |
-| 49–52 | Stick X/Y left & right |
-| 53 | Trailing/padding byte |
+
+> **USB padding:** Over Bluetooth, `0x30` reports are **49 bytes** (`1 + 1 + 1 + 3 + 6 + 1 + 36`). Over USB, controllers pad the interrupt transfer to 64 bytes (`len >= 49` is validated by `src/main.c`).
 
 **IMU layout per frame (12 bytes):**
-- Bytes 0–5: Accelerometer X, Y, Z (signed 16-bit little-endian × 3)
-- Bytes 6–11: Gyroscope X, Y, Z (signed 16-bit little-endian × 3)
+- Bytes 0–5: Accelerometer X, Y, Z (`int16_t` little-endian × 3)
+- Bytes 6–11: Gyroscope X, Y, Z (`int16_t` little-endian × 3)
 
-The three frames are consecutive, so frame *n* starts at byte `13 + 12*n`
-(13, 25, 37) and the sticks start at byte 49. That is what makes the total add
-up: `1 + 2 + 10 + 3*12 + 4 + 1 = 54` bytes.
+The three frames are consecutive, so frame *n* starts at byte `13 + 12*n` (`13`, `25`, `37`) and ends at byte `48`.
 
-> **Correction:** an earlier revision of this document said each IMU frame was
-> 16 bytes. That is inconsistent with the 54-byte report stated above —
-> `13 + 3*16 = 61` already overruns it. Nintendo/BetterJoy frames carry exactly
-> six int16 samples (3 accel + 3 gyro) with no temperature field, i.e. 12 bytes.
-> The corrected offsets are the ones used by `src/main.c` and asserted in
-> `tests/test_switch_pro.c`.
-
-### Report 0x21 — Subcommand Reply + Input (54 bytes)
+### Report 0x21 — Subcommand Reply + Input (49 bytes BT / 64 bytes USB)
 
 | Byte(s) | Field |
 |---------|-------|
 | 0 | Report ID = `0x21` |
-| 1 | SPI data count (for SPI reads) |
-| 2–10 | Response data (9 bytes for SPI payload) |
-| 11 | Subcommand that was acknowledged |
-| 12+ | Input report (same layout as 0x30) |
+| 1–12 | Standard input report header, buttons (`3..5`), packed 12-bit sticks (`6..11`), vibrator (`12`) |
+| 13 | Subcommand ACK byte |
+| 14 | Subcommand ID that was acknowledged (`readBuf[14]` in `src/main.c`) |
+| 15+ | Subcommand reply payload (e.g., SPI calibration data) |
 
-The code waits for `response[0] == 0x21 && response[11] == sc` (up to 10 retries
-with 100 ms timeout).
-
-> **Correction:** the reply carries the acknowledged subcommand code at byte 11,
-> not byte 14, and the 9-byte SPI payload occupies bytes 2–10. Byte 14 lands
-> inside the input portion, which is why matching on `response[14]` never
-> confirms a subcommand. `src/main.c` matches on byte 11.
-
-### Report 0x3F — Simple HID Mode (12 bytes)
+### Report 0x3F — Simple HID Mode Fallback (12 bytes)
 
 | Byte(s) | Field |
 |---------|-------|
 | 0 | Report ID = `0x3F` |
-| 1–11 | Button + stick data (simple, no IMU) |
+| 1–2 | Buttons (16-bit little-endian bitmask) |
+| 3 | D-pad hat (`0`–`7`, `> 7` neutral) |
+| 4–11 | Sticks — 4 axes (`LX`, `LY`, `RX`, `RY`) as **16-bit little-endian** (`uint16_t` LE) |
 
-This is the initial mode the controller enters on connection before the Full Mode (0x30) subcommand.
+Each 16-bit LE axis in `4..11` is right-shifted by 4 (`>> 4`) to a 12-bit value `[0..4095]` and scaled via `swpro_scale_axis_12bit_fast()` with `invert = 0` (Simple HID Y is already down-positive). This is the initial mode the controller enters before Full Mode (`0x30`) is enabled, and serves as a fallback for third-party pads that stay in `0x3F`.
 
-## 5b. Button Byte Layout
+## 5b. Button & Stick Layout
 
-The 10 button bytes of the 0x30 report are **not** one byte per button — they
-are three packed bitfields (bytes 3, 4 and 5) followed by seven unused bytes.
-The three groups are laid out so that a whole group can be read as one bitmask.
+The button data in `0x30` and `0x21` reports occupies **three packed bitfields** (bytes `3`, `4`, and `5`).
 
 ### Byte 3 — right cluster
 
-| Bit | Button | PS3 mapping |
-|-----|--------|-------------|
-| 0 | Y | Triangle |
-| 1 | X | Square |
-| 2 | B | Circle |
-| 3 | A | Cross |
+| Bit | Button | PS3 mapping (physical) |
+|-----|--------|------------------------|
+| 0 | Y (left) | Square |
+| 1 | X (top) | Triangle |
+| 2 | B (bottom) | Cross |
+| 3 | A (right) | Circle |
 | 4 | SR (right) | — |
 | 5 | SL (right) | — |
 | 6 | R | R1 |
@@ -152,8 +138,8 @@ The three groups are laid out so that a whole group can be read as one bitmask.
 | 1 | Plus | Start |
 | 2 | Right stick click | R3 |
 | 3 | Left stick click | L3 |
-| 4 | Home | — |
-| 5 | Capture | — |
+| 4 | Home | PS (`CELL_PAD_CTRL_LDD_PS`) |
+| 5 | Capture | Overlay / Spoof toggle |
 
 ### Byte 5 — left cluster
 
@@ -168,15 +154,20 @@ The three groups are laid out so that a whole group can be read as one bitmask.
 | 6 | L | L1 |
 | 7 | ZL | L2 |
 
-**Face-button mapping is diagonal.** On Nintendo hardware A sits where B is on
-an Xbox pad, so A maps to Cross, B to Circle, X to Square and Y to Triangle.
-Getting this wrong produces a pad whose face buttons are rotated 180°.
+**Face-button mapping:** By default (`switch_layout == 0`), `src/main.c` maps face buttons by **physical position** (`Y->Square`, `X->Triangle`, `B->Cross`, `A->Circle`). When `switch_layout` is enabled in the XMB UI, it switches to Nintendo label mapping (`A->Cross`, `B->Circle`, `X->Square`, `Y->Triangle`).
 
-### Sticks (bytes 49–52)
+### Sticks (bytes 6–11 in `0x30`/`0x21`)
 
-Left X, left Y, right X, right Y — one byte each, centred on `0x08` with a
-working range of roughly `0x00`–`0xFF`. PS3 pads use the same centred 8-bit
-convention, so no scaling is required beyond clamping.
+Each stick is packed into 3 bytes as two 12-bit unsigned values (`0`–`4095`, center `2048`):
+
+```c
+lx_12 = (uint16_t)buf[6] | ((uint16_t)(buf[7] & 0x0F) << 8);
+ly_12 = (uint16_t)(buf[7] >> 4) | ((uint16_t)buf[8] << 4);
+rx_12 = (uint16_t)buf[9] | ((uint16_t)(buf[10] & 0x0F) << 8);
+ry_12 = (uint16_t)(buf[10] >> 4) | ((uint16_t)buf[11] << 4);
+```
+
+`swpro_scale_axis_12bit_fast()` converts each 12-bit sample to PS3 8-bit `[0x00..0xFF]` (center `0x80`) using Q16 fixed-point calibration (`center = 2048`, `deadzone = 140`, `inv_pos_q16 = 6606`, `inv_neg_q16 = 6658`). In `0x30`/`0x21` reports, `ly_12` and `ry_12` are inverted (`invert = 1`) to match PS3's up-negative Y convention.
 
 ## 6. SPI Calibration — Key Addresses
 
@@ -205,7 +196,7 @@ Third-party controllers skip the SPI reads and use the `App.config` defaults dir
 | IN (pad → host) | `0x81` | Interrupt pipe for input reports |
 | OUT (host → pad) | `0x01` or `0x02` | Interrupt pipe for output reports |
 
-Both pipes must be opened for full Switch Pro functionality. The OUT pipe is required to send subcommands and rumble updates; the IN pipe receives the 54-byte Full Mode input reports.
+Both pipes must be opened for full Switch Pro functionality. The OUT pipe is required to send subcommands and rumble updates; the IN pipe receives the 49-byte (BT) / 64-byte (USB) Full Mode input reports.
 
 ## 8. Rumble Byte Reference
 

@@ -88,4 +88,7 @@ void xmb_ui_render_to_buffer(uint32_t *fb, uint32_t width, uint32_t height, uint
 /* Render overlay onto the active PS3 XMB display buffer (no-op on host) */
 void xmb_ui_render_xmb(void);
 
+/* Queue or emit a notification safely (deferred while RSX FIFO is paused) */
+void xmb_ui_notify(const char *msg);
+
 #endif /* _XMB_UI_H_ */

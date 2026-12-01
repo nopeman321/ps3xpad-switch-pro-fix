@@ -9,9 +9,9 @@
 #   make -C tests clean
 
 CC      ?= cc
-CFLAGS  ?= -std=c11 -O2
-WARN     = -Wall -Wextra -pedantic
-TARGETS  = test_switch_pro test_bt_dongle test_hen_integration test_xmb_ui
+CFLAGS  ?= -std=c99 -O2
+WARN     = -Wall -Wextra -Werror -pedantic
+TARGETS  = test_switch_pro test_bt_dongle test_hen_integration test_xmb_ui test_ds3_spoof
 
 .PHONY: all test run clean
 
@@ -24,22 +24,27 @@ test_bt_dongle: test_bt_dongle.c
 	$(CC) $(CFLAGS) $(WARN) -o $@ $<
 
 test_hen_integration: test_hen_integration.c
-	$(CC) $(CFLAGS) $(WARN) -o $@ $<
+	$(CC) $(CFLAGS) $(WARN) -pthread -o $@ $<
 
 test_xmb_ui: test_xmb_ui.c ../src/xmb_ui.c ../src/xmb_ui.h
 	$(CC) $(CFLAGS) $(WARN) -o $@ test_xmb_ui.c
+
+test_ds3_spoof: test_ds3_spoof.c
+	$(CC) $(CFLAGS) $(WARN) -o $@ $<
 
 test: $(TARGETS)
 	./test_switch_pro
 	./test_bt_dongle
 	./test_hen_integration
 	./test_xmb_ui
+	./test_ds3_spoof
 
 run: $(TARGETS)
 	./test_switch_pro
 	./test_bt_dongle
 	./test_hen_integration
 	./test_xmb_ui
+	./test_ds3_spoof
 
 clean:
-	rm -f $(TARGETS) test_switch_pro.exe test_bt_dongle.exe test_hen_integration.exe test_xmb_ui.exe
+	rm -f $(TARGETS) test_switch_pro.exe test_bt_dongle.exe test_hen_integration.exe test_xmb_ui.exe test_ds3_spoof.exe

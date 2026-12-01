@@ -1,14 +1,27 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 
 void *memset(void *m, int c, size_t n)
 {
-	char *s = (char *) m;
+	unsigned char *s = (unsigned char *)m;
+	unsigned char uc = (unsigned char)c;
 
-	while (n-- != 0)
-	{
-		*s++ = (char) c;
+	if (n >= 8) {
+		uint64_t pat = (uint64_t)uc * 0x0101010101010101ULL;
+		while (((uintptr_t)s & 7U) != 0 && n > 0) {
+			*s++ = uc;
+			n--;
+		}
+		while (n >= 8) {
+			*(uint64_t *)s = pat;
+			s += 8;
+			n -= 8;
+		}
+	}
+	while (n-- != 0) {
+		*s++ = uc;
 	}
 
 	return m;
@@ -16,15 +29,57 @@ void *memset(void *m, int c, size_t n)
 
 void *memcpy(void *dst0, const void *src0, size_t len0)
 {
-	char *dst = (char *)dst0;
-	char *src = (char *)src0;
+	unsigned char *dst = (unsigned char *)dst0;
+	const unsigned char *src = (const unsigned char *)src0;
 
-	void *save = dst0;
+	if (len0 >= 8 && ((((uintptr_t)dst ^ (uintptr_t)src) & 7U) == 0)) {
+		while (((uintptr_t)dst & 7U) != 0 && len0 > 0) {
+			*dst++ = *src++;
+			len0--;
+		}
+		while (len0 >= 8) {
+			*(uint64_t *)dst = *(const uint64_t *)src;
+			dst += 8;
+			src += 8;
+			len0 -= 8;
+		}
+	} else if (len0 >= 4 && ((((uintptr_t)dst ^ (uintptr_t)src) & 3U) == 0)) {
+		while (((uintptr_t)dst & 3U) != 0 && len0 > 0) {
+			*dst++ = *src++;
+			len0--;
+		}
+		while (len0 >= 4) {
+			*(uint32_t *)dst = *(const uint32_t *)src;
+			dst += 4;
+			src += 4;
+			len0 -= 4;
+		}
+	}
 
-	while (len0--)
+	while (len0--) {
 		*dst++ = *src++;
+	}
 
-	return save;
+	return dst0;
+}
+
+void *memmove(void *dst0, const void *src0, size_t len)
+{
+	unsigned char *dst = (unsigned char *)dst0;
+	const unsigned char *src = (const unsigned char *)src0;
+
+	if (dst == src || len == 0) {
+		return dst0;
+	}
+	if (dst < src) {
+		return memcpy(dst0, src0, len);
+	}
+	dst += len;
+	src += len;
+	while (len--) {
+		*--dst = *--src;
+	}
+	return dst0;
 }
 
 int memcmp(const void* s1, const void* s2,size_t n)
@@ -57,20 +112,30 @@ char *strchr(const char *s, int c)
 
 char *strstr(const char *s1, const char *s2)
 {
-    size_t n = strlen(s2);
-    if (n == 0) return (char *)s1;
-    while (*s1) {
-        // Ensure there are at least n characters left in s1
-        if (strlen(s1) < n) break;
-        if (strncmp(s1, s2, n) == 0)
-            return (char *)s1;
-        s1++;
+    if (*s2 == '\0') {
+        return (char *)s1;
     }
-    return 0;
+    for (; *s1 != '\0'; s1++) {
+        if (*s1 == *s2) {
+            const char *p1 = s1 + 1;
+            const char *p2 = s2 + 1;
+            while (*p1 != '\0' && *p2 != '\0' && *p1 == *p2) {
+                p1++;
+                p2++;
+            }
+            if (*p2 == '\0') {
+                return (char *)s1;
+            }
+            if (*p1 == '\0') {
+                return NULL;
+            }
+        }
+    }
+    return NULL;
 }
 
 
-int strncasecmp (__const char *s1, __const char *s2, size_t n)
+int strncasecmp (const char *s1, const char *s2, size_t n)
 {
   int c1, c2;
   while (n > 0)
@@ -94,7 +159,7 @@ int strncasecmp (__const char *s1, __const char *s2, size_t n)
   return 0;
 }
 
-int strcasecmp (__const char *s1, __const char *s2)
+int strcasecmp (const char *s1, const char *s2)
 {
     int c1, c2;
     while (*s1 && *s2)
@@ -167,6 +232,9 @@ char *strcat(char *dest, const char *src)
 
 char *strtok_r(char *str, const char *delim, char **saveptr)
 {
+    if (saveptr == NULL || delim == NULL) {
+        return NULL;
+    }
     // If str is NULL, continue from saved pointer
     if (str == NULL) {
         str = *saveptr;

@@ -14,6 +14,9 @@
  *   8. USBD callback disk I/O latency monitoring and file descriptor leak
  */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,9 +28,18 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+static void sleep_ms(unsigned int ms) {
+    Sleep((DWORD)ms);
+}
 #else
 #include <pthread.h>
 #include <unistd.h>
+static void sleep_ms(unsigned int ms) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000U);
+    ts.tv_nsec = (long)((ms % 1000U) * 1000000UL);
+    nanosleep(&ts, NULL);
+}
 #endif
 
 /* ------------------------------------------------------------------------- */
@@ -235,13 +247,16 @@ typedef struct {
     volatile bool running;
     volatile uint64_t inject_call_t0;
     volatile bool thread_exited;
-    bool simulate_infinite_hang;
+    volatile bool simulate_infinite_hang;
 } injection_lifecycle_sim_t;
 
 static injection_lifecycle_sim_t s_sim;
 
 #if defined(_WIN32)
 static DWORD WINAPI mock_inject_worker(LPVOID arg) {
+#else
+static void *mock_inject_worker(void *arg) {
+#endif
     (void)arg;
     while (s_sim.running) {
         /* Simulate poll cycle */
@@ -249,31 +264,39 @@ static DWORD WINAPI mock_inject_worker(LPVOID arg) {
             s_sim.inject_call_t0 = 1000000; /* Simulated timestamp */
             /* Worker hangs indefinitely in kernel, ignoring userland running flag */
             while (s_sim.simulate_infinite_hang) {
-                Sleep(10);
+                sleep_ms(10);
             }
             s_sim.inject_call_t0 = 0;
         } else {
-            Sleep(10);
+            sleep_ms(10);
         }
     }
     s_sim.thread_exited = true;
+#if defined(_WIN32)
     return 0;
-}
+#else
+    return NULL;
 #endif
+}
 
 static void test_unload_race_condition(void) {
     TEST_SECTION("3. PRX Unload Race Condition: Orphaned Thread vs DSI Panic");
 
-    memset(&s_sim, 0, sizeof(s_sim));
+    memset((void *)&s_sim, 0, sizeof(s_sim));
     s_sim.running = true;
     s_sim.simulate_infinite_hang = true;
 
 #if defined(_WIN32)
     HANDLE hThread = CreateThread(NULL, 0, mock_inject_worker, NULL, 0, NULL);
     TEST_CHECK(hThread != NULL, "Spawned mock injection thread");
+#else
+    pthread_t tid;
+    int rc = pthread_create(&tid, NULL, mock_inject_worker, NULL);
+    TEST_CHECK(rc == 0, "Spawned mock injection thread");
+#endif
 
     /* Wait for thread to enter 'hung' kernel call */
-    Sleep(50);
+    sleep_ms(50);
     TEST_CHECK(s_sim.inject_call_t0 != 0, "Injection thread entered kernel call (inject_call_t0 != 0)");
 
     /* Simulate xpadd_stop_thread() logic from main.c:3787-3802:
@@ -285,7 +308,7 @@ static void test_unload_race_condition(void) {
     int timed_out = 0;
     for (int i = 0; i < 10; i++) { /* Shortened for test speed */
         if (s_sim.inject_call_t0 != 0) {
-            Sleep(20);
+            sleep_ms(20);
         } else {
             break;
         }
@@ -312,8 +335,11 @@ static void test_unload_race_condition(void) {
 
     /* Clean up mock thread */
     s_sim.simulate_infinite_hang = false;
+#if defined(_WIN32)
     WaitForSingleObject(hThread, 1000);
     CloseHandle(hThread);
+#else
+    pthread_join(tid, NULL);
 #endif
 }
 
@@ -402,6 +428,8 @@ typedef struct {
     int dropped;
 #if defined(_WIN32)
     CRITICAL_SECTION cs;
+#else
+    pthread_mutex_t mtx;
 #endif
 } mock_ipc_queue_t;
 
@@ -411,6 +439,8 @@ static void queue_init(void) {
     memset(&g_queue, 0, sizeof(g_queue));
 #if defined(_WIN32)
     InitializeCriticalSection(&g_queue.cs);
+#else
+    pthread_mutex_init(&g_queue.mtx, NULL);
 #endif
 }
 
@@ -418,6 +448,9 @@ static bool queue_send(uint64_t d1, uint64_t d2) {
     bool ok = false;
 #if defined(_WIN32)
     EnterCriticalSection(&g_queue.cs);
+#else
+    pthread_mutex_lock(&g_queue.mtx);
+#endif
     if (g_queue.count < MOCK_QUEUE_CAPACITY) {
         g_queue.buffer[g_queue.tail].data1 = d1;
         g_queue.buffer[g_queue.tail].data2 = d2;
@@ -428,7 +461,10 @@ static bool queue_send(uint64_t d1, uint64_t d2) {
         g_queue.dropped++;
         ok = false;
     }
+#if defined(_WIN32)
     LeaveCriticalSection(&g_queue.cs);
+#else
+    pthread_mutex_unlock(&g_queue.mtx);
 #endif
     return ok;
 }
@@ -437,13 +473,19 @@ static int queue_drain(mock_event_t *out, int max_drain) {
     int drained = 0;
 #if defined(_WIN32)
     EnterCriticalSection(&g_queue.cs);
+#else
+    pthread_mutex_lock(&g_queue.mtx);
+#endif
     while (g_queue.count > 0 && drained < max_drain) {
         out[drained] = g_queue.buffer[g_queue.head];
         g_queue.head = (g_queue.head + 1) % MOCK_QUEUE_CAPACITY;
         g_queue.count--;
         drained++;
     }
+#if defined(_WIN32)
     LeaveCriticalSection(&g_queue.cs);
+#else
+    pthread_mutex_unlock(&g_queue.mtx);
 #endif
     return drained;
 }

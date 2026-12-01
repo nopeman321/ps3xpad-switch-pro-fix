@@ -13,7 +13,7 @@ PPU_CCLD = ppu-lv2-gcc
 PPU_CXXLD = ppu-lv2-g++
 PPU_PRX_CCLD = ppu-lv2-gcc
 PPU_PRX_CXXLD = ppu-lv2-g++
-PPU_PRX_EXPORTPICKUP = ppu-lve-prx-exportpickup
+PPU_PRX_EXPORTPICKUP = ppu-lv2-prx-exportpickup
 PPU_PRX_STRIP = ppu-lv2-prx-strip
 
 PPU_PRX_FLAGS = -mprx -mno-sn-ld -Os -ffunction-sections -fdata-sections -fno-builtin-printf -nodefaultlibs -std=gnu99 -Wno-shadow -Wno-unused-parameter
@@ -28,14 +28,17 @@ PPU_INCDIRS += -I$(CELL_TARGET_PATH)/ppu/include/cell/net
 PPU_SRCS = libc.c main.c bt_dongle.c xmb_ui.c
 PPU_PRX_LDLIBS 	= -lusbd_stub -lio_stub -lfs_stub #-ldbg_libio_stub
 PPU_PRX_TARGET = xpad.prx
+PPU_SPRX_TARGET = xpad.sprx
 
 CLEANFILES = $(PRX_DIR)/$(PPU_SPRX_TARGET)
 
 all:
+	@test -d "$(SCETOOL_DATA)" || (echo "ERROR: SCETOOL_DATA must be set to a valid scetool data directory" >&2; exit 1)
 	$(MAKE) $(PPU_OBJS_DEPENDS)
 	$(PPU_PRX_STRIP) $(PPU_PRX_STRIPFLAGS) $(PPU_PRX_TARGET)
-	scetool -0 SELF -1 TRUE -s FALSE -2 0A -3 1070000052000001 -4 01000002 -5 APP -6 0003004000000000 -A 0001000000000000 -e xpad.prx xpad.sprx
+	scetool -0 SELF -1 TRUE -s FALSE -2 0A -3 1070000052000001 -4 01000002 -5 APP -6 0003004000000000 -A 0001000000000000 -e $(PPU_PRX_TARGET) $(PPU_SPRX_TARGET)
+	@scetool -i $(PPU_SPRX_TARGET) | grep -q "Encrypted.*YES" || (echo "ERROR: $(PPU_SPRX_TARGET) is not encrypted/signed!" >&2; rm -f $(PPU_SPRX_TARGET); exit 1)
 
-main.o: ControlStruct.h xpad_rumble.h
+main.o: ControlStruct.h xpad_rumble.h bt_dongle.h xmb_ui.h
 
 include $(CELL_MK_DIR)/sdk.target.mk

@@ -25,6 +25,7 @@
 #include <sys/process.h>
 #include <sys/event.h>
 #include <sys/synchronization.h>
+#include <sys/timer.h>
 #include <cell/pad.h>
 #include "../src/xpad_rumble.h"
 
@@ -182,40 +183,46 @@ typedef struct {
 static pad_hook_t g_setActDirect_hook;
 static pad_hook_t g_getInfo2_hook;
 static pad_hook_t g_getDataExtra_hook;
+static volatile int32_t g_hook_in_flight = 0;
 
 // Resolve a target function pointer to its real module OPD {entry, toc}.
 // In a PS3 PRX linked against *_stub, taking &imported_func yields the address
 // of its .sceStub.text stub rather than an OPD:
-//   li   r12, seg@l       (0x3980xxxx)
-//   oris r12, r12, seg@h  (0x658Cxxxx)
-//   lwz  r12, disp(r12)   (0x818Cxxxx)
+//   Pattern A: li r12, lo15 (0x3980xxxx, bit 15 == 0) / oris r12, r12, seg@h / lwz r12, disp(r12)
+//   Pattern B: lis r12, hi16 (0x3D80xxxx) / ori r12, r12, lo16 / lwz r12, disp(r12)
 // which loads the resolved module OPD pointer from .data.sceFStub.
-// Returns NULL (fail-closed) if the pointer is NULL or the import is unresolved.
+// Returns NULL (fail-closed) if the pointer is NULL, unrecognized, or unresolved.
 static uint32_t *resolve_target_opd(void *target_func) {
   uint32_t *p = (uint32_t *)target_func;
+  uint32_t r12;
+  uint32_t stub_entry_addr;
+  uint32_t *opd;
 
   if (p == NULL) {
     return NULL;
   }
-  if ((p[0] & 0xFFFF0000u) == 0x39800000u &&
+  if ((p[0] & 0xFFFF8000u) == 0x39800000u &&
       (p[1] & 0xFFFF0000u) == 0x658C0000u &&
       (p[2] & 0xFFFF0000u) == 0x818C0000u) {
-    uint32_t r12 = (uint32_t)(int32_t)(int16_t)(p[0] & 0xFFFFu);
-    uint32_t stub_entry_addr;
-    uint32_t *opd;
-
+    r12 = p[0] & 0x7FFFu;
     r12 |= ((uint32_t)(p[1] & 0xFFFFu)) << 16;
-    stub_entry_addr = r12 + (uint32_t)(int32_t)(int16_t)(p[2] & 0xFFFFu);
-    if (stub_entry_addr == 0) {
-      return NULL;
-    }
-    opd = *(uint32_t **)(uintptr_t)stub_entry_addr;
-    if (opd == NULL || opd == p) {
-      return NULL;
-    }
-    return opd;
+  } else if ((p[0] & 0xFFFF0000u) == 0x3D800000u &&
+             (p[1] & 0xFFFF0000u) == 0x618C0000u &&
+             (p[2] & 0xFFFF0000u) == 0x818C0000u) {
+    r12 = (((uint32_t)(p[0] & 0xFFFFu)) << 16) | (uint32_t)(p[1] & 0xFFFFu);
+  } else {
+    return NULL;
   }
-  return p;
+
+  stub_entry_addr = r12 + (uint32_t)(int32_t)(int16_t)(p[2] & 0xFFFFu);
+  if (stub_entry_addr == 0) {
+    return NULL;
+  }
+  opd = *(uint32_t **)(uintptr_t)stub_entry_addr;
+  if (opd == NULL || opd == p) {
+    return NULL;
+  }
+  return opd;
 }
 
 // Write an {entry, toc} pair into an OPD slot (atomically when 8-byte aligned).
@@ -269,14 +276,20 @@ static void remove_pad_hook(pad_hook_t *h) {
 
 // Forward rumble actuator values, then call original cellPadSetActDirect.
 static int32_t hook_padSetActDirect(uint32_t port_no, CellPadActParam *param) {
+  int32_t ret;
+  (void)__sync_fetch_and_add(&g_hook_in_flight, 1);
   forward_actuator(port_no, param);
-  return ((padact_fn)(void *)g_setActDirect_hook.orig_opd)(port_no, param);
+  ret = ((padact_fn)(void *)g_setActDirect_hook.orig_opd)(port_no, param);
+  (void)__sync_fetch_and_sub(&g_hook_in_flight, 1);
+  return ret;
 }
 
 // Spoof connected LDD pads as standard DualShock 3 controllers in CellPadInfo2.
 // Real hardware DS3/STANDARD, BD remote, and disconnected ports are untouched.
 static int32_t hook_padGetInfo2(CellPadInfo2 *info) {
-  int32_t ret = ((padgetinfo2_fn)(void *)g_getInfo2_hook.orig_opd)(info);
+  int32_t ret;
+  (void)__sync_fetch_and_add(&g_hook_in_flight, 1);
+  ret = ((padgetinfo2_fn)(void *)g_getInfo2_hook.orig_opd)(info);
   if (ret == CELL_OK && info != NULL) {
     uint32_t i;
     for (i = 0; i < CELL_PAD_MAX_PORT_NUM; i++) {
@@ -287,15 +300,19 @@ static int32_t hook_padGetInfo2(CellPadInfo2 *info) {
       }
     }
   }
+  (void)__sync_fetch_and_sub(&g_hook_in_flight, 1);
   return ret;
 }
 
 // Spoof LDD device_type reported by cellPadGetDataExtra as standard DS3.
 static int32_t hook_padGetDataExtra(uint32_t port_no, uint32_t *device_type, CellPadData *data) {
-  int32_t ret = ((padgetdataextra_fn)(void *)g_getDataExtra_hook.orig_opd)(port_no, device_type, data);
+  int32_t ret;
+  (void)__sync_fetch_and_add(&g_hook_in_flight, 1);
+  ret = ((padgetdataextra_fn)(void *)g_getDataExtra_hook.orig_opd)(port_no, device_type, data);
   if (ret >= 0 && device_type != NULL && *device_type == CELL_PAD_DEV_TYPE_LDD) {
     *device_type = CELL_PAD_DEV_TYPE_STANDARD;
   }
+  (void)__sync_fetch_and_sub(&g_hook_in_flight, 1);
   return ret;
 }
 
@@ -303,9 +320,49 @@ static int32_t hook_padGetDataExtra(uint32_t port_no, uint32_t *device_type, Cel
 // Module lifecycle
 // ---------------------------------------------------------------------------
 
+static int32_t xpad_game_is_in_vsh(void) {
+  sys_prx_id_t ids[64];
+  sys_prx_get_module_list_t list;
+  uint32_t count;
+  uint32_t i;
+
+  memset(&list, 0, sizeof(list));
+  list.size = sizeof(list);
+  list.max = (uint32_t)(sizeof(ids) / sizeof(ids[0]));
+  list.idlist = (sys_prx_user_p_prx_id_t)ids;
+  if (sys_prx_get_module_list(0, &list) != CELL_OK) {
+    return 0;
+  }
+  count = list.count;
+  if (count > list.max) {
+    count = list.max;
+  }
+  for (i = 0; i < count; i++) {
+    sys_prx_module_info_t info;
+    char filename[SYS_PRX_MODULE_FILENAME_SIZE];
+
+    memset(&info, 0, sizeof(info));
+    memset(filename, 0, sizeof(filename));
+    info.size = sizeof(info);
+    info.filename = (sys_prx_user_pchar_t)filename;
+    info.filename_size = sizeof(filename);
+    if (sys_prx_get_module_info(ids[i], 0, &info) == CELL_OK) {
+      filename[sizeof(filename) - 1] = '\0';
+      if (strncmp(filename, "/dev_flash/vsh/", 15) == 0) {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 int xpad_game_start(uint64_t arg) {
   sys_mutex_attribute_t mattr;
   (void)arg;
+
+  if (xpad_game_is_in_vsh()) {
+    return SYS_PRX_NO_RESIDENT;
+  }
 
   memset(g_have_last, 0, sizeof(g_have_last));
   sys_mutex_attribute_initialize(mattr);
@@ -322,9 +379,17 @@ int xpad_game_start(uint64_t arg) {
 }
 
 int xpad_game_stop(void) {
+  int32_t wait_ms;
+
   remove_pad_hook(&g_getDataExtra_hook);
   remove_pad_hook(&g_getInfo2_hook);
   remove_pad_hook(&g_setActDirect_hook);
+  for (wait_ms = 0; wait_ms < 200 && __sync_fetch_and_add(&g_hook_in_flight, 0) > 0; wait_ms++) {
+    sys_timer_usleep(1000);
+  }
+  if (__sync_fetch_and_add(&g_hook_in_flight, 0) > 0) {
+    return SYS_PRX_STOP_FAILED;
+  }
   if (g_send_mutex_ok) {
     sys_mutex_lock(g_send_mutex, 0);
     rumble_disconnect();

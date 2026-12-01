@@ -239,30 +239,8 @@ enum XTYPES {
 // is what every report carries until a real rumble value arrives.
 static const uint8_t swpro_rumble_neutral[8] = {0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40};
 
-// Full-mode input report (0x30), 54 bytes.
-//
-//   [0]      report id
-//   [1..2]   global counter
-//   [3..5]   buttons, three packed bitfields
-//   [6..12]  unused in this mode
-//   [13..48] IMU, 3 frames of 12 bytes (accel xyz + gyro xyz, LE int16)
-//   [49..52] sticks: left X, left Y, right X, right Y
-//   [53]     trailing byte
-typedef struct {
-  uint8_t report_id;
-  uint8_t counter[2];
-  uint8_t buttons[10];
-  uint8_t imu[SWPRO_IMU_FRAMES][SWPRO_IMU_FRAME_BYTES];
-  uint8_t stick_lx, stick_ly, stick_rx, stick_ry;
-  uint8_t trailing;
-} PACKED SWPRO_FULL_REPORT_t;
-
-// Compile-time proof the struct matches the wire format. An earlier revision of
-// SWITCH_PRO_PROTOCOL.md claimed 16-byte IMU frames; that overruns the 54-byte
-// report, so these offsets are the corrected ones (see the document).
 #define SWPRO_OFF_BUTTONS 3
 #define SWPRO_OFF_IMU     13
-#define SWPRO_OFF_STICKS  49
 
 typedef struct xpad_device {
 	uint16_t vid;
@@ -483,6 +461,8 @@ typedef struct xpad_unit {
   int16_t swpro_gyr_bias_x;      /* Auto-calibration resting bias X */
   int16_t swpro_gyr_bias_y;    /* Auto-calibration resting bias Y */
   int16_t swpro_gyr_bias_z;    /* Auto-calibration resting bias Z */
+  uint8_t last_rumble_l;         /* Last left rumble value for BT keepalive */
+  uint8_t last_rumble_r;         /* Last right rumble value for BT keepalive */
 
   /* Buffer for interrupt transfer */
   unsigned char data[0];
@@ -1057,11 +1037,14 @@ static void devlist_warn(int32_t line_no, const char *reason) {
   show_msg(msg);
 }
 
+static void *_malloc(unsigned int size);
+static void _free(void *ptr);
+
 // load user devices from XPAD_DEVICES_PATH; format per line:
 //   VID, PID, NAME, XTYPE     (# comments, blank lines and quotes tolerated)
 static void load_extra_devices(void) {
-  static char fbuf[8192];
-  int32_t fd, line_no = 0;
+  char *fbuf;
+  int32_t fd, rc, line_no = 0;
   uint64_t nread = 0;
   char *line, *next, *p, *name, *xt, *last_comma, *scan;
   uint16_t vid, pid;
@@ -1071,8 +1054,19 @@ static void load_extra_devices(void) {
     xlog("no xpad_devices.txt, using built-in device table only");
     return; // no device list installed - built-ins only
   }
-  cellFsRead(fd, fbuf, sizeof(fbuf) - 1, &nread);
+  fbuf = (char *)_malloc(8192);
+  if (fbuf == NULL) {
+    cellFsClose(fd);
+    xlog("xpad_devices.txt: out of memory");
+    return;
+  }
+  rc = cellFsRead(fd, fbuf, 8191, &nread);
   cellFsClose(fd);
+  if (rc != CELL_FS_SUCCEEDED || nread >= 8192) {
+    _free(fbuf);
+    xlog_code("xpad_devices.txt read failed", rc);
+    return;
+  }
   fbuf[nread] = 0;
 
   line = fbuf;
@@ -1191,6 +1185,7 @@ static void load_extra_devices(void) {
     extra_count++;
     line = next;
   }
+  _free(fbuf);
   xlog_code("xpad_devices.txt entries loaded", extra_count);
 }
 
@@ -1825,16 +1820,31 @@ static uint32_t s_pending_ui_nav = 0;
 static uint8_t s_has_pending_ui_nav = 0;
 static XPAD_UNIT_t *s_pending_ui_unit = NULL;
 
+typedef int32_t (*vshmain_get_coop_mode_fn)(void);
+static vshmain_get_coop_mode_fn s_vshmain_get_coop_mode = NULL;
+
+static uint8_t is_in_xmb(void) {
+  if (s_vshmain_get_coop_mode == NULL) {
+    s_vshmain_get_coop_mode = (vshmain_get_coop_mode_fn)getNIDfunc("vshmain", 0xAE35CF2DU, 0);
+  }
+  if (s_vshmain_get_coop_mode == NULL) {
+    return 0; /* fail-closed */
+  }
+  return (s_vshmain_get_coop_mode() == 0) ? 1 : 0;
+}
+
 static void swpro_handle_capture_btn(XPAD_UNIT_t *unit, uint8_t star_now) {
   if (unit == NULL) {
     return;
   }
   if (star_now && !unit->swpro_star_prev) {
-    if (g_active_game_pid != 0) {
+    if (!is_in_xmb()) {
       if (xmb_ui_is_open()) {
         xmb_ui_close();
       }
-      g_manual_spoof_req = 1;
+      if (g_active_game_pid != 0) {
+        g_manual_spoof_req = 1;
+      }
     } else {
       uint8_t was_open = xmb_ui_is_open();
       xmb_ui_toggle();
@@ -1975,7 +1985,7 @@ static uint32_t find_game_funcs(uint32_t pid, uint32_t vsh_entry, const uint32_t
 
 static uint32_t find_eboot_cave(uint32_t pid, uint32_t need_bytes) {
   uint8_t ehdr[64];
-  uint32_t phdrs[32][14];
+  uint32_t ph[14];
   uint32_t phoff, phentsize, phnum, p, q;
   static uint8_t probe[512];
 
@@ -2000,17 +2010,16 @@ static uint32_t find_eboot_cave(uint32_t pid, uint32_t need_bytes) {
     return 0;
   }
   for (p = 0; p < phnum; p++) {
+    uint32_t p_type, p_flags, p_vaddr, p_memsz;
     if (ps3mapi_get_proc_mem(pid, 0x00010000ULL + (uint64_t)phoff + (uint64_t)(p * 56u),
-                             phdrs[p], sizeof(phdrs[p])) != 0) {
+                             ph, sizeof(ph)) != 0) {
       return 0;
     }
-  }
-  for (p = 0; p < phnum; p++) {
-    uint32_t p_type  = phdrs[p][0];
-    uint32_t p_flags = phdrs[p][1];
-    uint32_t p_vaddr = phdrs[p][5];
-    uint32_t p_memsz = phdrs[p][11];
-    if (p_type == 1u && (p_flags & 1u) != 0 && phdrs[p][4] == 0 && phdrs[p][10] == 0 &&
+    p_type  = ph[0];
+    p_flags = ph[1];
+    p_vaddr = ph[5];
+    p_memsz = ph[11];
+    if (p_type == 1u && (p_flags & 1u) != 0 && ph[4] == 0 && ph[10] == 0 &&
         p_memsz <= 0x10000000u) {
       uint32_t seg_end = p_vaddr + p_memsz;
       uint32_t page_end = (seg_end + 0xFFFu) & ~0xFFFu;
@@ -2020,9 +2029,16 @@ static uint32_t find_eboot_cave(uint32_t pid, uint32_t need_bytes) {
         continue;
       }
       for (q = 0; q < phnum; q++) {
-        if (q != p && phdrs[q][0] == 1u && phdrs[q][4] == 0 && phdrs[q][10] == 0) {
-          uint32_t o_start = phdrs[q][5];
-          uint32_t o_end = o_start + phdrs[q][11];
+        if (q == p) {
+          continue;
+        }
+        if (ps3mapi_get_proc_mem(pid, 0x00010000ULL + (uint64_t)phoff + (uint64_t)(q * 56u),
+                                 ph, sizeof(ph)) != 0) {
+          return 0;
+        }
+        if (ph[0] == 1u && ph[4] == 0 && ph[10] == 0) {
+          uint32_t o_start = ph[5];
+          uint32_t o_end = o_start + ph[11];
           if (cave < o_end && (cave + need_bytes) > o_start) {
             overlaps = 1;
             break;
@@ -2251,6 +2267,36 @@ static int32_t pid_in_list(uint32_t pid, const uint32_t *pids) {
   return 0;
 }
 
+static uint32_t spoof_failed_pids[PS3MAPI_MAX_PROC];
+
+static int32_t already_spoof_failed(uint32_t pid) {
+  return pid_in_list(pid, spoof_failed_pids);
+}
+
+static void mark_spoof_failed(uint32_t pid) {
+  int32_t i;
+
+  if (already_spoof_failed(pid)) {
+    return;
+  }
+  for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
+    if (spoof_failed_pids[i] == 0) {
+      spoof_failed_pids[i] = pid;
+      return;
+    }
+  }
+}
+
+static void clear_spoof_failed(uint32_t pid) {
+  int32_t i;
+
+  for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
+    if (spoof_failed_pids[i] == pid) {
+      spoof_failed_pids[i] = 0;
+    }
+  }
+}
+
 static int32_t already_injected(uint32_t pid) {
   return pid_in_list(pid, injected_pids);
 }
@@ -2339,6 +2385,9 @@ static void try_auto_inject(void) {
       pending_pids[i] = 0;
       pending_age[i] = 0;
     }
+    if (spoof_failed_pids[i] != 0 && !pid_in_list(spoof_failed_pids[i], pids)) {
+      spoof_failed_pids[i] = 0;
+    }
   }
 
   uint32_t found_game_pid = 0;
@@ -2347,7 +2396,7 @@ static void try_auto_inject(void) {
     if (pids[i] == 0) {
       continue;
     }
-    if (already_injected(pids[i])) {
+    if (already_injected(pids[i]) || already_spoof_failed(pids[i])) {
       found_game_pid = pids[i];
       continue;
     }
@@ -2378,6 +2427,9 @@ static void try_auto_inject(void) {
     }
     if (r == 0) {
       mark_injected(pids[i]);
+      pending_forget(pids[i]);
+    } else if (r == -2) {
+      mark_spoof_failed(pids[i]);
       pending_forget(pids[i]);
     }
     if (auto_inject_prx_enabled) {
@@ -2415,6 +2467,7 @@ static void try_auto_inject(void) {
       if (already_injected(found_game_pid)) {
         show_msg((char *)"XPAD: DS3 Spoof Already Active");
       } else {
+        clear_spoof_failed(found_game_pid);
         ps3mapi_get_proc_name(found_game_pid, name);
         name[sizeof(name) - 1] = 0;
         xlog_proc("mem-spoof: manual Capture trigger in", name, found_game_pid);
@@ -2424,6 +2477,9 @@ static void try_auto_inject(void) {
           pending_forget(found_game_pid);
           show_msg((char *)"XPAD: DS3 Spoof Injected!");
         } else {
+          if (r == -2) {
+            mark_spoof_failed(found_game_pid);
+          }
           show_msg((char *)"XPAD: DS3 Spoof Failed");
         }
       }
@@ -2886,16 +2942,26 @@ static int32_t xpad_detach_all(void) {
   return(CELL_USBD_DETACH_SUCCEEDED);
 }
 
-static void xpad_read_report(int32_t id, uint8_t *readBuf) {
+static inline uint16_t xpad_invert_axis_u8(uint8_t hi_byte) {
+  uint8_t u = (uint8_t)(hi_byte ^ 0x80U);
+  uint16_t inv = (uint16_t)(256U - (uint16_t)u);
+  return (inv > 255U) ? 255U : inv;
+}
+
+static void xpad_parse_common_report(int32_t id, const uint8_t *pkt) {
   uint16_t *digit0, *digit1, *digit2,
            *analog_rx, *analog_ry, *analog_lx, *analog_ly,
            *press_l2, *press_r2, *press_l1, *press_r1,
            *press_up, *press_down, *press_left, *press_right,
            *press_cross, *press_square, *press_circle, *press_triangle;
-  XBOX360_IN_REPORT *report;
+  uint16_t buttons;
+  uint8_t trigL, trigR;
   CellPadData data;
 
-  report = (XBOX360_IN_REPORT *)readBuf;
+  buttons = (uint16_t)(((uint16_t)pkt[2] << 8) | (uint16_t)pkt[3]);
+  trigL = pkt[4];
+  trigR = pkt[5];
+
   memset(&data, 0, sizeof(CellPadData));
   data.len = 24;
 
@@ -2931,54 +2997,57 @@ static void xpad_read_report(int32_t id, uint8_t *readBuf) {
   data.button[CELL_PAD_BTN_OFFSET_SENSOR_G] = 0x0200;
 
   // read values from Xbox controller and map it to the virtual pad
-  *digit0 = (report->buttons & btnXbox) ? *digit0 | CELL_PAD_CTRL_LDD_PS : *digit0 & ~CELL_PAD_CTRL_LDD_PS;
-  *digit1 = (report->buttons & btnDigiLeft) ? *digit1 | CELL_PAD_CTRL_LEFT : *digit1 & ~CELL_PAD_CTRL_LEFT;
-  *digit1 = (report->buttons & btnDigiDown) ? *digit1 | CELL_PAD_CTRL_DOWN : *digit1 & ~CELL_PAD_CTRL_DOWN;
-  *digit1 = (report->buttons & btnDigiRight) ? *digit1 | CELL_PAD_CTRL_RIGHT : *digit1 & ~CELL_PAD_CTRL_RIGHT;
-  *digit1 = (report->buttons & btnDigiUp) ? *digit1 | CELL_PAD_CTRL_UP : *digit1 & ~CELL_PAD_CTRL_UP;
-  *digit1 = (report->buttons & btnStart) ? *digit1 | CELL_PAD_CTRL_START : *digit1 & ~CELL_PAD_CTRL_START;
-  *digit1 = (report->buttons & btnHatRight) ? *digit1 | CELL_PAD_CTRL_R3 : *digit1 & ~CELL_PAD_CTRL_R3;
-  *digit1 = (report->buttons & btnHatLeft) ? *digit1 | CELL_PAD_CTRL_L3 : *digit1 & ~CELL_PAD_CTRL_L3;
-  *digit1 = (report->buttons & btnBack) ? *digit1 | CELL_PAD_CTRL_SELECT : *digit1 & ~CELL_PAD_CTRL_SELECT;
-  *digit2 = (report->buttons & btnX) ? *digit2 | CELL_PAD_CTRL_SQUARE : *digit2 & ~CELL_PAD_CTRL_SQUARE;
-  *digit2 = (report->buttons & btnA) ? *digit2 | CELL_PAD_CTRL_CROSS : *digit2 & ~CELL_PAD_CTRL_CROSS;
-  *digit2 = (report->buttons & btnB) ? *digit2 | CELL_PAD_CTRL_CIRCLE : *digit2 & ~CELL_PAD_CTRL_CIRCLE;
-  *digit2 = (report->buttons & btnY) ? *digit2 | CELL_PAD_CTRL_TRIANGLE : *digit2 & ~CELL_PAD_CTRL_TRIANGLE;
-  *digit2 = (report->buttons & btnShoulderRight) ? *digit2 | CELL_PAD_CTRL_R1 : *digit2 & ~CELL_PAD_CTRL_R1;
-  *digit2 = (report->buttons & btnShoulderLeft) ? *digit2 | CELL_PAD_CTRL_L1 : *digit2 & ~CELL_PAD_CTRL_L1;
-  *digit2 = (report->trigL > 0) ? *digit2 | CELL_PAD_CTRL_L2 : *digit2 & ~CELL_PAD_CTRL_L2;
-  *digit2 = (report->trigR > 0) ? *digit2 | CELL_PAD_CTRL_R2 : *digit2 & ~CELL_PAD_CTRL_R2;
+  *digit0 = (buttons & btnXbox) ? *digit0 | CELL_PAD_CTRL_LDD_PS : *digit0 & ~CELL_PAD_CTRL_LDD_PS;
+  *digit1 = (buttons & btnDigiLeft) ? *digit1 | CELL_PAD_CTRL_LEFT : *digit1 & ~CELL_PAD_CTRL_LEFT;
+  *digit1 = (buttons & btnDigiDown) ? *digit1 | CELL_PAD_CTRL_DOWN : *digit1 & ~CELL_PAD_CTRL_DOWN;
+  *digit1 = (buttons & btnDigiRight) ? *digit1 | CELL_PAD_CTRL_RIGHT : *digit1 & ~CELL_PAD_CTRL_RIGHT;
+  *digit1 = (buttons & btnDigiUp) ? *digit1 | CELL_PAD_CTRL_UP : *digit1 & ~CELL_PAD_CTRL_UP;
+  *digit1 = (buttons & btnStart) ? *digit1 | CELL_PAD_CTRL_START : *digit1 & ~CELL_PAD_CTRL_START;
+  *digit1 = (buttons & btnHatRight) ? *digit1 | CELL_PAD_CTRL_R3 : *digit1 & ~CELL_PAD_CTRL_R3;
+  *digit1 = (buttons & btnHatLeft) ? *digit1 | CELL_PAD_CTRL_L3 : *digit1 & ~CELL_PAD_CTRL_L3;
+  *digit1 = (buttons & btnBack) ? *digit1 | CELL_PAD_CTRL_SELECT : *digit1 & ~CELL_PAD_CTRL_SELECT;
+  *digit2 = (buttons & btnX) ? *digit2 | CELL_PAD_CTRL_SQUARE : *digit2 & ~CELL_PAD_CTRL_SQUARE;
+  *digit2 = (buttons & btnA) ? *digit2 | CELL_PAD_CTRL_CROSS : *digit2 & ~CELL_PAD_CTRL_CROSS;
+  *digit2 = (buttons & btnB) ? *digit2 | CELL_PAD_CTRL_CIRCLE : *digit2 & ~CELL_PAD_CTRL_CIRCLE;
+  *digit2 = (buttons & btnY) ? *digit2 | CELL_PAD_CTRL_TRIANGLE : *digit2 & ~CELL_PAD_CTRL_TRIANGLE;
+  *digit2 = (buttons & btnShoulderRight) ? *digit2 | CELL_PAD_CTRL_R1 : *digit2 & ~CELL_PAD_CTRL_R1;
+  *digit2 = (buttons & btnShoulderLeft) ? *digit2 | CELL_PAD_CTRL_L1 : *digit2 & ~CELL_PAD_CTRL_L1;
+  *digit2 = (trigL > 0) ? *digit2 | CELL_PAD_CTRL_L2 : *digit2 & ~CELL_PAD_CTRL_L2;
+  *digit2 = (trigR > 0) ? *digit2 | CELL_PAD_CTRL_R2 : *digit2 & ~CELL_PAD_CTRL_R2;
 
   // emulate pressure values except for L2 and R2, button presses correspond to max sensitivity value
-  *press_l2 = (report->trigL);
-  *press_r2 = (report->trigR);
-  *press_l1 = (report->buttons & btnShoulderLeft) ? 0xFF : 0;
-  *press_r1 = (report->buttons & btnShoulderRight) ? 0xFF : 0;
-  *press_up = (report->buttons & btnDigiUp) ? 0xFF : 0;
-  *press_down = (report->buttons & btnDigiDown) ? 0xFF : 0;
-  *press_left = (report->buttons & btnDigiLeft) ? 0xFF : 0;
-  *press_right = (report->buttons & btnDigiRight) ? 0xFF : 0;
-  *press_square = (report->buttons & btnX) ? 0xFF : 0;
-  *press_circle = (report->buttons & btnB) ? 0xFF : 0;
-  *press_cross = (report->buttons & btnA) ? 0xFF : 0;
-  *press_triangle = (report->buttons & btnY) ? 0xFF : 0;
+  *press_l2 = trigL;
+  *press_r2 = trigR;
+  *press_l1 = (buttons & btnShoulderLeft) ? 0xFF : 0;
+  *press_r1 = (buttons & btnShoulderRight) ? 0xFF : 0;
+  *press_up = (buttons & btnDigiUp) ? 0xFF : 0;
+  *press_down = (buttons & btnDigiDown) ? 0xFF : 0;
+  *press_left = (buttons & btnDigiLeft) ? 0xFF : 0;
+  *press_right = (buttons & btnDigiRight) ? 0xFF : 0;
+  *press_square = (buttons & btnX) ? 0xFF : 0;
+  *press_circle = (buttons & btnB) ? 0xFF : 0;
+  *press_cross = (buttons & btnA) ? 0xFF : 0;
+  *press_triangle = (buttons & btnY) ? 0xFF : 0;
 
-  // PS3 pads use 8 bit values for each axis while Xbox pads use 16 bit
-  // convert Xbox analog values for PS3 compatibility
-  *analog_rx = (report->right.x-0x80) & 0x00FF;
-  *analog_ry = ((report->right.y ^ 0xFF)-0x80) & 0x00FF;
-  *analog_lx = (report->left.x-0x80) & 0x00FF;
-  *analog_ly = ((report->left.y ^ 0xFF)-0x80) & 0x00FF;
+  // PS3 pads use 8 bit values for each axis while Xbox pads use 16 bit LE
+  // convert Xbox analog values for PS3 compatibility (exact 0x80 center)
+  *analog_lx = (uint16_t)(pkt[7] ^ 0x80U);
+  *analog_ly = xpad_invert_axis_u8(pkt[9]);
+  *analog_rx = (uint16_t)(pkt[11] ^ 0x80U);
+  *analog_ry = xpad_invert_axis_u8(pkt[13]);
 
   // send pad data to virtual pad
   cellPadLddDataInsert(handle[id], &data);
+}
+
+static void xpad_read_report(int32_t id, uint8_t *readBuf) {
+  xpad_parse_common_report(id, readBuf);
 }
 
 static int32_t xpad_read_input(XPAD_UNIT_t *unit, void *data) {
   unsigned char *p;
   unsigned char *xpadbuf;
   int32_t have_report = 0;
-  XBOX360_IN_REPORT *report;
 
   p = (unsigned char *)data;
   if (unit == NULL) {
@@ -2991,9 +3060,8 @@ static int32_t xpad_read_input(XPAD_UNIT_t *unit, void *data) {
   block(unit->rb_mutex);
   while (unit->rblen > 0) {
     xpadbuf = &unit->ringbuf[unit->rp][0];
-    report = (XBOX360_IN_REPORT *)&xpadbuf[2];
     if ((xpadbuf[1] >= sizeof(XBOX360_IN_REPORT)) &&
-        (report->header.command == inReport) && (report->header.size == sizeof(XBOX360_IN_REPORT))) {
+        (xpadbuf[2] == inReport) && (xpadbuf[3] == sizeof(XBOX360_IN_REPORT))) {
       memcpy(p, &xpadbuf[2], xpadbuf[1]);
       have_report = 1;
     }
@@ -3220,91 +3288,7 @@ static int32_t xpadw_detach_all(void) {
 }
 
 static void xpadw_read_report(int32_t id, uint8_t *readBuf) {
-  uint16_t *digit0, *digit1, *digit2,
-           *analog_rx, *analog_ry, *analog_lx, *analog_ly,
-           *press_l2, *press_r2, *press_l1, *press_r1,
-           *press_up, *press_down, *press_left, *press_right,
-           *press_cross, *press_square, *press_circle, *press_triangle;
-  XBOX360W_IN_REPORT *report;
-  CellPadData data;
-
-  report = (XBOX360W_IN_REPORT *)readBuf;
-  memset(&data, 0, sizeof(CellPadData));
-  data.len = 24;
-
-  // map location of each button in virtual pad's data
-  digit0 = &data.button[0];
-  digit1 = &data.button[CELL_PAD_BTN_OFFSET_DIGITAL1];
-  digit2 = &data.button[CELL_PAD_BTN_OFFSET_DIGITAL2];
-  analog_rx = &data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X];
-  analog_ry = &data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y];
-  analog_lx = &data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X];
-  analog_ly = &data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y];
-  press_l2 = &data.button[CELL_PAD_BTN_OFFSET_PRESS_L2];
-  press_r2 = &data.button[CELL_PAD_BTN_OFFSET_PRESS_R2];
-  press_l1 = &data.button[CELL_PAD_BTN_OFFSET_PRESS_L1];
-  press_r1 = &data.button[CELL_PAD_BTN_OFFSET_PRESS_R1];
-  press_right = &data.button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT];
-  press_left = &data.button[CELL_PAD_BTN_OFFSET_PRESS_LEFT];
-  press_up = &data.button[CELL_PAD_BTN_OFFSET_PRESS_UP];
-  press_down = &data.button[CELL_PAD_BTN_OFFSET_PRESS_DOWN];
-  press_cross = &data.button[CELL_PAD_BTN_OFFSET_PRESS_CROSS];
-  press_square = &data.button[CELL_PAD_BTN_OFFSET_PRESS_SQUARE];
-  press_circle = &data.button[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE];
-  press_triangle = &data.button[CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE];
-
-  // set default controller values
-  data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = 0x0080;
-  data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = 0x0080;
-  data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = 0x0080;
-  data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = 0x0080;
-  data.button[CELL_PAD_BTN_OFFSET_SENSOR_X] = 0x0200;
-  data.button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = 0x0200;
-  data.button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = 0x0200;
-  data.button[CELL_PAD_BTN_OFFSET_SENSOR_G] = 0x0200;
-
-  // read values from Xbox controller and map it to the virtual pad
-  *digit0 = (report->buttons & btnXbox) ? *digit0 | CELL_PAD_CTRL_LDD_PS : *digit0 & ~CELL_PAD_CTRL_LDD_PS;
-  *digit1 = (report->buttons & btnDigiLeft) ? *digit1 | CELL_PAD_CTRL_LEFT : *digit1 & ~CELL_PAD_CTRL_LEFT;
-  *digit1 = (report->buttons & btnDigiDown) ? *digit1 | CELL_PAD_CTRL_DOWN : *digit1 & ~CELL_PAD_CTRL_DOWN;
-  *digit1 = (report->buttons & btnDigiRight) ? *digit1 | CELL_PAD_CTRL_RIGHT : *digit1 & ~CELL_PAD_CTRL_RIGHT;
-  *digit1 = (report->buttons & btnDigiUp) ? *digit1 | CELL_PAD_CTRL_UP : *digit1 & ~CELL_PAD_CTRL_UP;
-  *digit1 = (report->buttons & btnStart) ? *digit1 | CELL_PAD_CTRL_START : *digit1 & ~CELL_PAD_CTRL_START;
-  *digit1 = (report->buttons & btnHatRight) ? *digit1 | CELL_PAD_CTRL_R3 : *digit1 & ~CELL_PAD_CTRL_R3;
-  *digit1 = (report->buttons & btnHatLeft) ? *digit1 | CELL_PAD_CTRL_L3 : *digit1 & ~CELL_PAD_CTRL_L3;
-  *digit1 = (report->buttons & btnBack) ? *digit1 | CELL_PAD_CTRL_SELECT : *digit1 & ~CELL_PAD_CTRL_SELECT;
-  *digit2 = (report->buttons & btnX) ? *digit2 | CELL_PAD_CTRL_SQUARE : *digit2 & ~CELL_PAD_CTRL_SQUARE;
-  *digit2 = (report->buttons & btnA) ? *digit2 | CELL_PAD_CTRL_CROSS : *digit2 & ~CELL_PAD_CTRL_CROSS;
-  *digit2 = (report->buttons & btnB) ? *digit2 | CELL_PAD_CTRL_CIRCLE : *digit2 & ~CELL_PAD_CTRL_CIRCLE;
-  *digit2 = (report->buttons & btnY) ? *digit2 | CELL_PAD_CTRL_TRIANGLE : *digit2 & ~CELL_PAD_CTRL_TRIANGLE;
-  *digit2 = (report->buttons & btnShoulderRight) ? *digit2 | CELL_PAD_CTRL_R1 : *digit2 & ~CELL_PAD_CTRL_R1;
-  *digit2 = (report->buttons & btnShoulderLeft) ? *digit2 | CELL_PAD_CTRL_L1 : *digit2 & ~CELL_PAD_CTRL_L1;
-  *digit2 = (report->trigL > 0) ? *digit2 | CELL_PAD_CTRL_L2 : *digit2 & ~CELL_PAD_CTRL_L2;
-  *digit2 = (report->trigR > 0) ? *digit2 | CELL_PAD_CTRL_R2 : *digit2 & ~CELL_PAD_CTRL_R2;
-
-  // emulate pressure values except for L2 and R2, button presses correspond to max sensitivity value
-  *press_l2 = (report->trigL);
-  *press_r2 = (report->trigR);
-  *press_l1 = (report->buttons & btnShoulderLeft) ? 0xFF : 0;
-  *press_r1 = (report->buttons & btnShoulderRight) ? 0xFF : 0;
-  *press_up = (report->buttons & btnDigiUp) ? 0xFF : 0;
-  *press_down = (report->buttons & btnDigiDown) ? 0xFF : 0;
-  *press_left = (report->buttons & btnDigiLeft) ? 0xFF : 0;
-  *press_right = (report->buttons & btnDigiRight) ? 0xFF : 0;
-  *press_square = (report->buttons & btnX) ? 0xFF : 0;
-  *press_circle = (report->buttons & btnB) ? 0xFF : 0;
-  *press_cross = (report->buttons & btnA) ? 0xFF : 0;
-  *press_triangle = (report->buttons & btnY) ? 0xFF : 0;
-
-  // PS3 pads use 8 bit values for each axis while Xbox pads use 16 bit
-  // convert Xbox analog values for PS3 compatibility 
-  *analog_rx = (report->right.x-0x80) & 0x00FF;
-  *analog_ry = ((report->right.y ^ 0xFF)-0x80) & 0x00FF;
-  *analog_lx = (report->left.x-0x80) & 0x00FF;
-  *analog_ly = ((report->left.y ^ 0xFF)-0x80) & 0x00FF;
-
-  // send pad data to virtual pad
-  cellPadLddDataInsert(handle[id], &data);
+  xpad_parse_common_report(id, readBuf + 4);
 }
 
 static int32_t xpadw_read_input(XPAD_UNIT_t *unit, void *data) {
@@ -3313,7 +3297,6 @@ static int32_t xpadw_read_input(XPAD_UNIT_t *unit, void *data) {
   unsigned char *xpadbuf;
   int32_t have_report = 0;
   int32_t pending = 0; /* +1 connect, -1 disconnect; last event wins */
-  XBOX360W_IN_REPORT *report;
 
   p = (unsigned char *)data;
   if (unit == NULL) {
@@ -3334,9 +3317,8 @@ static int32_t xpadw_read_input(XPAD_UNIT_t *unit, void *data) {
         have_report = 0; // drop any report from before the disconnect
       }
     }
-    report = (XBOX360W_IN_REPORT *)pkt;
     if ((xpadbuf[1] >= sizeof(XBOX360W_IN_REPORT)) && (pkt[1] == 0x01) &&
-        (report->header.command == inReport) && (report->header.size == sizeof(XBOX360W_IN_REPORT))) {
+        (pkt[4] == inReport) && (pkt[5] == sizeof(XBOX360W_IN_REPORT))) {
       memcpy(p, pkt, xpadbuf[1]);
       have_report = 1;
     }
@@ -3379,6 +3361,11 @@ static int32_t xpadw_set_led(XPAD_UNIT_t *unit, uint8_t led) {
 }
 
 static int32_t xpadw_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval) {
+  xpad_ui_config_t *cfg = xmb_ui_get_config();
+  if (cfg != NULL && !cfg->rumble_enabled) {
+    lval = 0;
+    rval = 0;
+  }
   // full 12-byte wireless rumble command, matching the Linux xpad driver and
   // xboxdrv; a truncated payload leaves the motors unset on many receivers
   uint8_t out[12] = {0x00, 0x01, 0x0f, 0xc0, 0x00, lval, rval, 0x00, 0x00, 0x00, 0x00, 0x00};
@@ -3509,9 +3496,9 @@ static int32_t swpro_attach(int32_t dev_id) {
     return(CELL_USBD_ATTACH_FAILED);
   }
   payload = SWAP16(ep_in->wMaxPacketSize);
-  // the endpoint must carry the whole 54-byte full report; a smaller endpoint
-  // means this is not a full-size pad (and the sticks would be truncated)
-  if (payload < SWPRO_FULL_REPORT_LEN) {
+  // the endpoint must carry at least the 49-byte full report + IMU; a smaller endpoint
+  // means this is not a full-size pad (and the IMU/sticks would be truncated)
+  if (payload < 49) {
     xlog_code("Switch attach failed: IN endpoint too small", payload);
     return(CELL_USBD_ATTACH_FAILED);
   }
@@ -3554,6 +3541,7 @@ static int32_t swpro_attach(int32_t dev_id) {
   unit->swpro_state = SWPRO_STATE_IDLE;
   unit->swpro_timer = 0;
   unit->swpro_inited = 0;
+  unit->swpro_recal_pending = 1;
   // switch the pad into full mode + IMU + vibration before streaming starts;
   // the set_configuration callback re-sends the LED, so do the init after it
   if (unit_submit_begin(unit)) {
@@ -3620,18 +3608,47 @@ static inline uint8_t swpro_clamp8(int32_t v) {
   return (uint8_t)v;
 }
 
-static uint8_t swpro_scale_axis_12bit(uint16_t raw, int invert) {
-  int32_t d = (int32_t)raw - 2048;
+typedef struct {
+  uint16_t center;
+  uint16_t deadzone;
+  uint32_t inv_pos_q16;
+  uint32_t inv_neg_q16;
+} swpro_axis_cal_t;
+
+/* Precomputed Q16 fixed-point calibration for 12-bit Switch Pro sticks:
+   center = 2048, deadzone = 140, useful travel = 1400 (effective = 1260).
+   inv_pos_q16 = ceil((127 << 16) / 1260) = 6606
+   inv_neg_q16 = ceil((128 << 16) / 1260) = 6658 */
+static const swpro_axis_cal_t s_swpro_default_cal = {
+  2048U, 140U, 6606U, 6658U
+};
+
+static uint8_t swpro_scale_axis_12bit_fast(uint16_t raw, int invert, const swpro_axis_cal_t *cal) {
+  int32_t d;
+  int32_t dz;
+  int32_t delta;
   int32_t v;
-  // Deadzone around 2048 (~7%)
-  if (d > -140 && d < 140) {
-    return 0x80;
+
+  if (cal == NULL) {
+    cal = &s_swpro_default_cal;
   }
-  // Useful factory travel on Switch Pro / 8BitDo is ~ +/- 1400 around 2048
-  v = 128 + ((d * 127) / 1400);
+  d = (int32_t)raw - (int32_t)cal->center;
+  dz = (int32_t)cal->deadzone;
+
+  if (d > dz) {
+    delta = (int32_t)(((uint32_t)(d - dz) * cal->inv_pos_q16) >> 16);
+  } else if (d < -dz) {
+    delta = -(int32_t)(((uint32_t)((-d) - dz) * cal->inv_neg_q16) >> 16);
+  } else {
+    return 0x80U;
+  }
+
+  if (invert) {
+    delta = -delta;
+  }
+  v = 128 + delta;
   if (v < 0) v = 0;
   if (v > 255) v = 255;
-  if (invert) v = 255 - v;
   return (uint8_t)v;
 }
 
@@ -3704,8 +3721,8 @@ static void swpro_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf, i
     uint16_t rx_12 = (uint16_t)readBuf[9] | ((uint16_t)(readBuf[10] & 0x0F) << 8);
     uint16_t ry_12 = (uint16_t)(readBuf[10] >> 4) | ((uint16_t)readBuf[11] << 4);
 
-    uint8_t lx_8 = swpro_scale_axis_12bit(lx_12, 0);
-    uint8_t ly_8 = swpro_scale_axis_12bit(ly_12, 1); /* invert Y for PS3 */
+    uint8_t lx_8 = swpro_scale_axis_12bit_fast(lx_12, 0, &s_swpro_default_cal);
+    uint8_t ly_8 = swpro_scale_axis_12bit_fast(ly_12, 1, &s_swpro_default_cal); /* invert Y for PS3 */
 
     if (xmb_ui_is_open()) {
       uint32_t nav = 0;
@@ -3740,8 +3757,8 @@ static void swpro_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf, i
 
     *analog_lx = lx_8;
     *analog_ly = ly_8;
-    *analog_rx = swpro_scale_axis_12bit(rx_12, 0);
-    *analog_ry = swpro_scale_axis_12bit(ry_12, 1); /* invert Y for PS3 */
+    *analog_rx = swpro_scale_axis_12bit_fast(rx_12, 0, &s_swpro_default_cal);
+    *analog_ry = swpro_scale_axis_12bit_fast(ry_12, 1, &s_swpro_default_cal); /* invert Y for PS3 */
 
     if (cfg->switch_layout) {
       /* Nintendo Switch label layout: A->Cross, B->Circle, X->Square, Y->Triangle */
@@ -3843,15 +3860,18 @@ static void swpro_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf, i
       // Mode B: Gyro-to-Right-Stick Aiming
       if (unit != NULL) {
         if (unit->swpro_recal_pending) {
-          unit->swpro_recal_sum_y += avg_gyr_y;
-          unit->swpro_recal_sum_z += avg_gyr_z;
-          if (++unit->swpro_recal_count >= 16) {
-            unit->swpro_gyr_bias_y = (int16_t)(unit->swpro_recal_sum_y / 16);
-            unit->swpro_gyr_bias_z = (int16_t)(unit->swpro_recal_sum_z / 16);
-            unit->swpro_recal_sum_y = 0;
-            unit->swpro_recal_sum_z = 0;
-            unit->swpro_recal_count = 0;
-            unit->swpro_recal_pending = 0;
+          if (avg_gyr_y > -500 && avg_gyr_y < 500 &&
+              avg_gyr_z > -500 && avg_gyr_z < 500) {
+            unit->swpro_recal_sum_y += avg_gyr_y;
+            unit->swpro_recal_sum_z += avg_gyr_z;
+            if (++unit->swpro_recal_count >= 32) {
+              unit->swpro_gyr_bias_y = (int16_t)(unit->swpro_recal_sum_y / 32);
+              unit->swpro_gyr_bias_z = (int16_t)(unit->swpro_recal_sum_z / 32);
+              unit->swpro_recal_sum_y = 0;
+              unit->swpro_recal_sum_z = 0;
+              unit->swpro_recal_count = 0;
+              unit->swpro_recal_pending = 0;
+            }
           }
         }
         uint8_t gmode = cfg->gyro_mode;
@@ -3886,6 +3906,12 @@ static void swpro_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf, i
     // 0x3F simple HID report: readBuf[1..2] buttons, readBuf[3] hat, readBuf[4..11] 4 axes 16-bit LE
     uint16_t b = (uint16_t)readBuf[1] | ((uint16_t)readBuf[2] << 8);
     uint8_t hat = readBuf[3];
+    uint16_t lx_12 = (uint16_t)(((uint16_t)readBuf[4] | ((uint16_t)readBuf[5] << 8)) >> 4);
+    uint16_t ly_12 = (uint16_t)(((uint16_t)readBuf[6] | ((uint16_t)readBuf[7] << 8)) >> 4);
+    uint16_t rx_12 = (uint16_t)(((uint16_t)readBuf[8] | ((uint16_t)readBuf[9] << 8)) >> 4);
+    uint16_t ry_12 = (uint16_t)(((uint16_t)readBuf[10] | ((uint16_t)readBuf[11] << 8)) >> 4);
+    uint8_t lx_8 = swpro_scale_axis_12bit_fast(lx_12, 0, &s_swpro_default_cal);
+    uint8_t ly_8 = swpro_scale_axis_12bit_fast(ly_12, 0, &s_swpro_default_cal);
 
     if (unit != NULL && !unit->is_bt && cfg->conn_mode == XPAD_CONN_BLUETOOTH && btd_is_connected()) {
       cellPadLddDataInsert(handle[id], &data);
@@ -3896,10 +3922,10 @@ static void swpro_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf, i
 
     if (xmb_ui_is_open()) {
       uint32_t nav = 0;
-      if (hat == 0 || hat == 1 || hat == 7 || readBuf[7] < 0x40) nav |= UI_NAV_UP;
-      if (hat == 3 || hat == 4 || hat == 5 || readBuf[7] > 0xC0) nav |= UI_NAV_DOWN;
-      if (hat == 5 || hat == 6 || hat == 7 || readBuf[5] < 0x40) nav |= UI_NAV_LEFT;
-      if (hat == 1 || hat == 2 || hat == 3 || readBuf[5] > 0xC0) nav |= UI_NAV_RIGHT;
+      if (hat == 0 || hat == 1 || hat == 7 || ly_8 < 0x40) nav |= UI_NAV_UP;
+      if (hat == 3 || hat == 4 || hat == 5 || ly_8 > 0xC0) nav |= UI_NAV_DOWN;
+      if (hat == 5 || hat == 6 || hat == 7 || lx_8 < 0x40) nav |= UI_NAV_LEFT;
+      if (hat == 1 || hat == 2 || hat == 3 || lx_8 > 0xC0) nav |= UI_NAV_RIGHT;
       if (cfg->switch_layout) {
         if (b & (1 << 0)) nav |= UI_NAV_CONFIRM;
         if (b & (1 << 1)) nav |= UI_NAV_BACK;
@@ -3926,22 +3952,22 @@ static void swpro_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf, i
     }
 
     // Hat to D-pad
-    if (hat == 0 || hat == 1 || hat == 7) *digit1 |= CELL_PAD_CTRL_UP;
-    if (hat == 1 || hat == 2 || hat == 3) *digit1 |= CELL_PAD_CTRL_RIGHT;
-    if (hat == 3 || hat == 4 || hat == 5) *digit1 |= CELL_PAD_CTRL_DOWN;
-    if (hat == 5 || hat == 6 || hat == 7) *digit1 |= CELL_PAD_CTRL_LEFT;
+    if (hat == 0 || hat == 1 || hat == 7) { *digit1 |= CELL_PAD_CTRL_UP;    *press_up = 0xFF; }
+    if (hat == 1 || hat == 2 || hat == 3) { *digit1 |= CELL_PAD_CTRL_RIGHT; *press_right = 0xFF; }
+    if (hat == 3 || hat == 4 || hat == 5) { *digit1 |= CELL_PAD_CTRL_DOWN;  *press_down = 0xFF; }
+    if (hat == 5 || hat == 6 || hat == 7) { *digit1 |= CELL_PAD_CTRL_LEFT;  *press_left = 0xFF; }
 
     // Face buttons: Simple HID: bit0=A, bit1=B, bit2=X, bit3=Y
     if (cfg->switch_layout) {
-      if (b & (1 << 2)) *digit2 |= CELL_PAD_CTRL_SQUARE;   // X -> Square
-      if (b & (1 << 3)) *digit2 |= CELL_PAD_CTRL_TRIANGLE; // Y -> Triangle
-      if (b & (1 << 0)) *digit2 |= CELL_PAD_CTRL_CROSS;    // A -> Cross
-      if (b & (1 << 1)) *digit2 |= CELL_PAD_CTRL_CIRCLE;   // B -> Circle
+      if (b & (1 << 2)) { *digit2 |= CELL_PAD_CTRL_SQUARE;   *press_square = 0xFF; }   // X -> Square
+      if (b & (1 << 3)) { *digit2 |= CELL_PAD_CTRL_TRIANGLE; *press_triangle = 0xFF; } // Y -> Triangle
+      if (b & (1 << 0)) { *digit2 |= CELL_PAD_CTRL_CROSS;    *press_cross = 0xFF; }    // A -> Cross
+      if (b & (1 << 1)) { *digit2 |= CELL_PAD_CTRL_CIRCLE;   *press_circle = 0xFF; }   // B -> Circle
     } else {
-      if (b & (1 << 3)) *digit2 |= CELL_PAD_CTRL_SQUARE;   // Y (left) -> Square
-      if (b & (1 << 2)) *digit2 |= CELL_PAD_CTRL_TRIANGLE; // X (top) -> Triangle
-      if (b & (1 << 1)) *digit2 |= CELL_PAD_CTRL_CROSS;    // B (bottom) -> Cross
-      if (b & (1 << 0)) *digit2 |= CELL_PAD_CTRL_CIRCLE;   // A (right) -> Circle
+      if (b & (1 << 3)) { *digit2 |= CELL_PAD_CTRL_SQUARE;   *press_square = 0xFF; }   // Y (left) -> Square
+      if (b & (1 << 2)) { *digit2 |= CELL_PAD_CTRL_TRIANGLE; *press_triangle = 0xFF; } // X (top) -> Triangle
+      if (b & (1 << 1)) { *digit2 |= CELL_PAD_CTRL_CROSS;    *press_cross = 0xFF; }    // B (bottom) -> Cross
+      if (b & (1 << 0)) { *digit2 |= CELL_PAD_CTRL_CIRCLE;   *press_circle = 0xFF; }   // A (right) -> Circle
     }
 
     if (b & (1 << 9)) *digit1 |= CELL_PAD_CTRL_START;    // Plus
@@ -3962,10 +3988,10 @@ static void swpro_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf, i
       if (b & (1 << 6)) { *digit2 |= CELL_PAD_CTRL_L2; *press_l2 = 0xFF; }
     }
 
-    *analog_lx = readBuf[5]; // take high byte of 16-bit LE (or middle)
-    *analog_ly = 255 - readBuf[7];
-    *analog_rx = readBuf[9];
-    *analog_ry = 255 - readBuf[11];
+    *analog_lx = lx_8;
+    *analog_ly = ly_8;
+    *analog_rx = swpro_scale_axis_12bit_fast(rx_12, 0, &s_swpro_default_cal);
+    *analog_ry = swpro_scale_axis_12bit_fast(ry_12, 0, &s_swpro_default_cal);
   } else {
     return;
   }
@@ -4046,6 +4072,8 @@ static int32_t swpro_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval) {
     lval = 0;
     rval = 0;
   }
+  unit->last_rumble_l = lval;
+  unit->last_rumble_r = rval;
   memset(out, 0, sizeof(out));
   out[0] = SWPRO_OUT_RUMBLE;
   out[1] = unit->swpro_counter & 0x0F;
@@ -4117,6 +4145,7 @@ void *btd_create_switch_unit(void) {
   unit->set_led = swpro_set_led;
   unit->set_rumble = swpro_set_rumble;
   unit->o_pipe = -2;
+  unit->swpro_recal_pending = 1;
 
   block(xpad_mutex);
   if (register_ldd_controller(unit) != CELL_PAD_OK) {
@@ -4454,9 +4483,9 @@ static void ui_on_conn_mode_changed(uint8_t new_mode) {
 
 static void ui_on_dongle_rescan(void) {
   if (btd_rescan_dongle() == 0) {
-    show_msg((char *)"XPAD: Rescanning BT Dongle...");
+    xmb_ui_notify("XPAD: Rescanning BT Dongle...");
   } else {
-    show_msg((char *)"XPAD: No BT Dongle attached!");
+    xmb_ui_notify("XPAD: No BT Dongle attached!");
   }
 }
 
@@ -4599,7 +4628,7 @@ static void xpadd_thread(uint64_t arg) {
   } else {
     xlog("auto-inject: PRX load enabled (opt-in file present)");
   }
-  if (sys_ppu_thread_create(&inject_thread_id, inject_thread, 0ULL, 1000, 0x2000,
+  if (sys_ppu_thread_create(&inject_thread_id, inject_thread, 0ULL, 1000, 0x8000,
                             SYS_PPU_THREAD_CREATE_JOINABLE, INJECT_THREAD_NAME) != CELL_OK) {
     inject_thread_id = (sys_ppu_thread_t)-1;
     xlog("mem-spoof: thread create failed, DS3 memory spoofing disabled");
@@ -4624,7 +4653,7 @@ static void xpadd_thread(uint64_t arg) {
             if (unit->is_bt && unit->swpro_state == SWPRO_STATE_DONE) {
               if (++unit->swpro_keepalive_timer >= 100) { /* Keepalive every 1.0 second */
                 unit->swpro_keepalive_timer = 0;
-                swpro_set_rumble(unit, 0, 0);
+                swpro_set_rumble(unit, unit->last_rumble_l, unit->last_rumble_r);
               }
             }
         }
@@ -4660,7 +4689,6 @@ static void xpadd_thread(uint64_t arg) {
       }
     }
     {
-      uint32_t active_pid = g_active_game_pid;
       uint8_t any_unit = 0;
       for (i = 0; i < MAX_UNIT_NUM; i++) {
         if (XPAD.units[i] != NULL) {
@@ -4668,7 +4696,7 @@ static void xpadd_thread(uint64_t arg) {
           break;
         }
       }
-      if (active_pid != 0 || !any_unit) {
+      if (!is_in_xmb() || !any_unit) {
         if (xmb_ui_is_open()) {
           xmb_ui_close();
         }
@@ -4706,7 +4734,7 @@ static void xpadd_thread(uint64_t arg) {
 }
 
 int xpadd_start(uint64_t arg) {
-  sys_ppu_thread_create(&thread_id, xpadd_thread, 0ULL, -0x1d8, 0x2000, SYS_PPU_THREAD_CREATE_JOINABLE, THREAD_NAME);
+  sys_ppu_thread_create(&thread_id, xpadd_thread, 0ULL, -0x1d8, 0x8000, SYS_PPU_THREAD_CREATE_JOINABLE, THREAD_NAME);
   _sys_ppu_thread_exit(0);
   return(SYS_PRX_RESIDENT);
 }
@@ -4758,7 +4786,7 @@ int xpadd_stop(void) {
   sys_ppu_thread_t t;
   uint64_t exit_code = 0;
 
-  sys_ppu_thread_create(&t, xpadd_stop_thread, 0ULL, 0, 0x2000, SYS_PPU_THREAD_CREATE_JOINABLE, STOP_THREAD_NAME);
+  sys_ppu_thread_create(&t, xpadd_stop_thread, 0ULL, 0, 0x8000, SYS_PPU_THREAD_CREATE_JOINABLE, STOP_THREAD_NAME);
   sys_ppu_thread_join(t, &exit_code);
   if (exit_code != 0) {
     _sys_ppu_thread_exit(SYS_PRX_STOP_ERROR);

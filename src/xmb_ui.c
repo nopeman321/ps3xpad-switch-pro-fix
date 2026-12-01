@@ -116,27 +116,52 @@ typedef struct {
 } xmb_ui_state_t;
 
 static xmb_ui_state_t s_ui;
+static char s_pending_notify[204];
+static uint8_t s_has_pending_notify = 0;
 
 #ifdef __CELLOS_LV2__
 #define VSH_RSX_VRAM_BASE   0xC0000000UL
 #define VSH_RSX_FB_OFF_ADDR 0x60201104UL
 
 typedef uint32_t (*paf_get_dim_fn)(void);
+typedef int32_t (*vshmain_get_coop_mode_fn)(void);
 
 static paf_get_dim_fn s_paf_get_disp_w = NULL;
 static paf_get_dim_fn s_paf_get_disp_h = NULL;
+static vshmain_get_coop_mode_fn s_vshmain_get_coop_mode = NULL;
 static uint8_t s_paf_resolved = 0;
 static uint8_t s_rsx_paused = 0;
-static uint32_t s_refresh_ticks = 0;
 
 static void rsx_fifo_pause(uint8_t pause) {
   /* lv2 sys_rsx_context_attribute(0x55555555, pause ? 2 : 3, 0, 0, 0, 0) */
   system_call_6(0x2A2, 0x55555555ULL, (uint64_t)(pause ? 2 : 3), 0, 0, 0, 0);
 }
+
+static uint8_t xmb_ui_is_in_xmb(void) {
+  if (s_vshmain_get_coop_mode == NULL && s_ui.cb.resolve_nid != NULL) {
+    s_vshmain_get_coop_mode = (vshmain_get_coop_mode_fn)s_ui.cb.resolve_nid("vshmain", 0xAE35CF2DU, 0);
+  }
+  if (s_vshmain_get_coop_mode == NULL) {
+    return 0; /* fail-closed */
+  }
+  return (s_vshmain_get_coop_mode() == 0) ? 1 : 0;
+}
 #endif
+
+static void ui_flush_pending_notify(void) {
+  if (s_has_pending_notify) {
+    s_has_pending_notify = 0;
+    if (s_ui.cb.on_notify != NULL) {
+      s_ui.cb.on_notify(s_pending_notify);
+    }
+    s_pending_notify[0] = '\0';
+  }
+}
 
 void xmb_ui_init(const xmb_ui_callbacks_t *cb) {
   memset(&s_ui, 0, sizeof(s_ui));
+  s_has_pending_notify = 0;
+  s_pending_notify[0] = '\0';
   s_ui.cfg.conn_mode = XPAD_CONN_BLUETOOTH;
   s_ui.cfg.switch_layout = 0;
   s_ui.cfg.gyro_mode = XPAD_GYRO_OFF;
@@ -156,6 +181,11 @@ void xmb_ui_toggle(void) {
 }
 
 void xmb_ui_open(void) {
+#ifdef __CELLOS_LV2__
+  if (!xmb_ui_is_in_xmb()) {
+    return;
+  }
+#endif
   s_ui.is_open = 1;
   s_ui.selected = UI_ITEM_SWITCH_LAYOUT;
   s_ui.dirty = 1;
@@ -174,6 +204,7 @@ void xmb_ui_close(void) {
     s_rsx_paused = 0;
   }
 #endif
+  ui_flush_pending_notify();
 }
 
 uint8_t xmb_ui_is_open(void) {
@@ -195,9 +226,28 @@ void xmb_ui_set_config(const xpad_ui_config_t *cfg) {
 }
 
 static void ui_notify(const char *msg) {
-  if (s_ui.cb.on_notify != NULL && msg != NULL) {
+  if (msg == NULL) {
+    return;
+  }
+#ifdef __CELLOS_LV2__
+  if (s_rsx_paused) {
+    size_t len = strlen(msg);
+    if (len >= sizeof(s_pending_notify)) {
+      len = sizeof(s_pending_notify) - 1U;
+    }
+    memcpy(s_pending_notify, msg, len);
+    s_pending_notify[len] = '\0';
+    s_has_pending_notify = 1;
+    return;
+  }
+#endif
+  if (s_ui.cb.on_notify != NULL) {
     s_ui.cb.on_notify(msg);
   }
+}
+
+void xmb_ui_notify(const char *msg) {
+  ui_notify(msg);
 }
 
 static void ui_activate_item(int32_t idx, int32_t dir) {
@@ -341,91 +391,6 @@ void xmb_ui_handle_input(uint32_t nav_mask) {
   }
   if (edge & UI_NAV_CONFIRM) {
     ui_activate_item(s_ui.selected, 0);
-  }
-}
-
-/* --------------------------------------------------------------------------
- * Software ARGB8888 Drawing Primitives (Purple Terminal Theme)
- * -------------------------------------------------------------------------- */
-static uint32_t blend_argb(uint32_t dst, uint32_t src) {
-  uint32_t a = (src >> 24) & 0xFFU;
-  uint32_t inv_a;
-  uint32_t r, g, b;
-
-  if (a == 0xFFU) return src;
-  if (a == 0x00U) return dst;
-
-  inv_a = 255U - a;
-  r = ((((src >> 16) & 0xFFU) * a) + (((dst >> 16) & 0xFFU) * inv_a)) / 255U;
-  g = ((((src >> 8) & 0xFFU) * a) + (((dst >> 8) & 0xFFU) * inv_a)) / 255U;
-  b = (((src & 0xFFU) * a) + ((dst & 0xFFU) * inv_a)) / 255U;
-  return 0xFF000000U | (r << 16) | (g << 8) | b;
-}
-
-static void fill_rect(uint32_t *fb, uint32_t fb_w, uint32_t fb_h, uint32_t stride_px,
-                      int32_t x, int32_t y, int32_t w, int32_t h, uint32_t col) {
-  int32_t x0 = x < 0 ? 0 : x;
-  int32_t y0 = y < 0 ? 0 : y;
-  int32_t x1 = (x + w > (int32_t)fb_w) ? (int32_t)fb_w : (x + w);
-  int32_t y1 = (y + h > (int32_t)fb_h) ? (int32_t)fb_h : (y + h);
-  int32_t px, py;
-
-  if (x0 >= x1 || y0 >= y1) return;
-
-  if ((col >> 24) == 0xFFU) {
-    for (py = y0; py < y1; py++) {
-      uint32_t *row = fb + (uint32_t)py * stride_px;
-      for (px = x0; px < x1; px++) {
-        row[px] = col;
-      }
-    }
-    return;
-  }
-
-  for (py = y0; py < y1; py++) {
-    uint32_t *row = fb + (uint32_t)py * stride_px;
-    for (px = x0; px < x1; px++) {
-      row[px] = blend_argb(row[px], col);
-    }
-  }
-}
-
-static void draw_char(uint32_t *fb, uint32_t fb_w, uint32_t fb_h, uint32_t stride_px,
-                      int32_t x, int32_t y, char ch, uint32_t col, int32_t scale) {
-  uint8_t idx;
-  int32_t row, bit, sy, sx;
-
-  if (ch < 0x20 || ch > 0x7E) {
-    ch = '?';
-  }
-  idx = (uint8_t)(ch - 0x20);
-
-  for (row = 0; row < 8; row++) {
-    uint8_t bits = s_font8x8[idx][row];
-    for (bit = 0; bit < 8; bit++) {
-      if (bits & (1U << bit)) {
-        for (sy = 0; sy < scale; sy++) {
-          int32_t py = y + row * scale + sy;
-          if (py < 0 || py >= (int32_t)fb_h) continue;
-          for (sx = 0; sx < scale; sx++) {
-            int32_t px = x + bit * scale + sx;
-            if (px >= 0 && px < (int32_t)fb_w) {
-              fb[(uint32_t)py * stride_px + (uint32_t)px] = col;
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-static void draw_text(uint32_t *fb, uint32_t fb_w, uint32_t fb_h, uint32_t stride_px,
-                      int32_t x, int32_t y, const char *str, uint32_t col, int32_t scale) {
-  int32_t adv = 8 * scale;
-  while (str != NULL && *str != '\0') {
-    draw_char(fb, fb_w, fb_h, stride_px, x, y, *str, col, scale);
-    x += adv;
-    str++;
   }
 }
 
@@ -672,7 +637,15 @@ void xmb_ui_render_xmb(void) {
     if (s_rsx_paused) {
       rsx_fifo_pause(0);
       s_rsx_paused = 0;
+      ui_flush_pending_notify();
     }
+    s_last_status = NULL;
+    s_last_bt_conn = -1;
+    return;
+  }
+
+  if (!xmb_ui_is_in_xmb()) {
+    xmb_ui_close();
     s_last_status = NULL;
     s_last_bt_conn = -1;
     return;
@@ -682,7 +655,6 @@ void xmb_ui_render_xmb(void) {
     rsx_fifo_pause(1);
     s_rsx_paused = 1;
     s_ui.dirty = 1;
-    s_refresh_ticks = 0;
   }
 
   cur_status = (s_ui.cb.get_dongle_status != NULL) ? s_ui.cb.get_dongle_status() : NULL;
@@ -728,11 +700,12 @@ void xmb_ui_render_xmb(void) {
   }
 
   fb_offset = *(volatile uint32_t *)VSH_RSX_FB_OFF_ADDR;
-  if (fb_offset >= 0x10000000U) {
+  if ((fb_offset & 63U) != 0U ||
+      (uint64_t)fb_offset + (uint64_t)h * (uint64_t)pitch > 0x0F900000ULL) {
     return;
   }
 
-  fb = (uint32_t *)(VSH_RSX_VRAM_BASE + fb_offset);
+  fb = (uint32_t *)(uintptr_t)(VSH_RSX_VRAM_BASE + fb_offset);
   xmb_ui_render_to_buffer(fb, w, h, pitch);
 #endif
 }

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/nopeman321/ps3xpad-switch-pro-fix/actions/workflows/ci.yml/badge.svg)](https://github.com/nopeman321/ps3xpad-switch-pro-fix/actions/workflows/ci.yml)
 
-`xpad.sprx` is a VSH plugin for PS3 (CFW with PS3HEN / webMAN MOD) that registers USB
+`xpad.sprx` is a VSH plugin for PS3 (CFW / HFW with PS3HEN / webMAN MOD) that registers USB
 gamepads with the system through the `cellUsbd` LDD interface, so games and the XMB see
 them as first-party pads.
 
@@ -55,14 +55,25 @@ All three are fixed here.
 
 ## Installation
 
+### PS3HEN + webMAN MOD (Mandatory Deferred Load)
+
+On **PS3HEN + webMAN MOD**, loading `xpad.sprx` directly from `boot_plugins.txt` can race with HEN / VSH initialization. You **must** keep only `webftp_server.sprx` in `/dev_hdd0/boot_plugins.txt`:
+
+```
+/dev_hdd0/plugins/webftp_server.sprx
+```
+
+And load `xpad.sprx` deferred from `/dev_hdd0/autoexec.bat`:
+
+```
+wait xmb
+wait 5
+/vshplugin.ps3mapi?prx=/dev_hdd0/plugins/xpad.sprx&load_slot=3
+```
+
 ### Wired Mode (USB)
 1. Copy `xpad.sprx` to `/dev_hdd0/plugins/` on your PS3.
-2. Add this line to `/dev_hdd0/boot_plugins.txt`:
-
-   ```
-   /dev_hdd0/plugins/xpad.sprx
-   ```
-
+2. Configure `/dev_hdd0/boot_plugins.txt` and `/dev_hdd0/autoexec.bat` as shown above (or add `/dev_hdd0/plugins/xpad.sprx` to `boot_plugins.txt` on standard CFW).
 3. Reboot the console (or hot-reload via webMAN / PS3MAPI).
 
 ### Wireless Mode (Realtek RTL8761BU Bluetooth 5.3 Dongle)
@@ -76,6 +87,11 @@ All three are fixed here.
 > plugin for rumble forwarding and must be injected per-game (webMAN → *Game Plugins*),
 > not loaded globally in VSH. Having it in `boot_plugins.txt` is what caused the
 > crashes when mounting ISO images.
+
+### XMB Overlay (v1.4) & PS3MAPI Spoofing (v1.5)
+
+- **XMB Overlay (v1.4):** Renders an in-XMB status overlay (connected controller state, battery/LEDs, and active mode) using VSH drawing primitives without interfering with game rendering.
+- **PS3MAPI `SET_PROC_MEM` Spoofing (v1.5):** Uses PS3MAPI `SET_PROC_MEM` to patch/spoof pad structures in target game memory when needed, allowing games that bypass standard `cellPad` VSH hooks to recognize the controller cleanly.
 
 ### Button layout
 
@@ -245,7 +261,7 @@ A healthy init reaches `DONE` within ~1.5 s of attach. If it stops at
 
 ## Credits
 
-Built on [Osirix/ps3xpad](https://github.com/Osirix/ps3xpad). Protocol details
+Built on [OsirisX/ps3xpad](https://github.com/OsirisX/ps3xpad). Protocol details
 cross-checked against
 [dekuNukem/Nintendo_Switch_Reverse_Engineering](https://github.com/dekuNukem/Nintendo_Switch_Reverse_Engineering)
 and BetterJoy.
