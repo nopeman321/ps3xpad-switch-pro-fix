@@ -1820,17 +1820,18 @@ static uint32_t s_pending_ui_nav = 0;
 static uint8_t s_has_pending_ui_nav = 0;
 static XPAD_UNIT_t *s_pending_ui_unit = NULL;
 
-typedef int32_t (*vshmain_get_coop_mode_fn)(void);
-static vshmain_get_coop_mode_fn s_vshmain_get_coop_mode = NULL;
+typedef uint32_t (*vshmain_get_running_mode_fn)(void);
+static vshmain_get_running_mode_fn s_vshmain_get_running_mode = NULL;
 
 static uint8_t is_in_xmb(void) {
-  if (s_vshmain_get_coop_mode == NULL) {
-    s_vshmain_get_coop_mode = (vshmain_get_coop_mode_fn)getNIDfunc("vshmain", 0xAE35CF2DU, 0);
+  // vshmain_EB757101 (GetCurrentRunningMode): 0 = XMB, non-zero = in-game/app
+  if (s_vshmain_get_running_mode == NULL) {
+    s_vshmain_get_running_mode = (vshmain_get_running_mode_fn)getNIDfunc("vshmain", 0xEB757101U, 0);
   }
-  if (s_vshmain_get_coop_mode == NULL) {
+  if (s_vshmain_get_running_mode == NULL) {
     return 0; /* fail-closed */
   }
-  return (s_vshmain_get_coop_mode() == 0) ? 1 : 0;
+  return (s_vshmain_get_running_mode() == 0U) ? 1 : 0;
 }
 
 static void swpro_handle_capture_btn(XPAD_UNIT_t *unit, uint8_t star_now) {
@@ -1871,29 +1872,37 @@ static void xlog_addr(const char *what, uint32_t addr) {
 
 static uint32_t *resolve_vsh_opd(void *target_func) {
   uint32_t *p = (uint32_t *)target_func;
+  uint32_t r12;
+  uint32_t stub_entry_addr;
+  uint32_t *opd;
 
   if (p == NULL) {
     return NULL;
   }
+  // Pattern A: li r12, lo16 / oris r12, r12, seg@h / lwz r12, disp(r12)
   if ((p[0] & 0xFFFF0000u) == 0x39800000u &&
       (p[1] & 0xFFFF0000u) == 0x658C0000u &&
       (p[2] & 0xFFFF0000u) == 0x818C0000u) {
-    uint32_t r12 = (uint32_t)(int32_t)(int16_t)(p[0] & 0xFFFFu);
-    uint32_t stub_entry_addr;
-    uint32_t *opd;
-
+    r12 = (uint32_t)(int32_t)(int16_t)(p[0] & 0xFFFFu);
     r12 |= ((uint32_t)(p[1] & 0xFFFFu)) << 16;
-    stub_entry_addr = r12 + (uint32_t)(int32_t)(int16_t)(p[2] & 0xFFFFu);
-    if (stub_entry_addr == 0) {
-      return NULL;
-    }
-    opd = *(uint32_t **)(uintptr_t)stub_entry_addr;
-    if (opd == NULL || opd == p) {
-      return NULL;
-    }
-    return opd;
+  // Pattern B: lis r12, hi16 / ori r12, r12, lo16 / lwz r12, disp(r12)
+  } else if ((p[0] & 0xFFFF0000u) == 0x3D800000u &&
+             (p[1] & 0xFFFF0000u) == 0x618C0000u &&
+             (p[2] & 0xFFFF0000u) == 0x818C0000u) {
+    r12 = (((uint32_t)(p[0] & 0xFFFFu)) << 16) | (uint32_t)(p[1] & 0xFFFFu);
+  } else {
+    return NULL; /* fail-closed */
   }
-  return p;
+
+  stub_entry_addr = r12 + (uint32_t)(int32_t)(int16_t)(p[2] & 0xFFFFu);
+  if (stub_entry_addr == 0) {
+    return NULL;
+  }
+  opd = *(uint32_t **)(uintptr_t)stub_entry_addr;
+  if (opd == NULL || opd == p) {
+    return NULL;
+  }
+  return opd;
 }
 
 static inline int32_t insn_match(uint32_t a, uint32_t b) {
@@ -1917,81 +1926,76 @@ static int32_t sig_match(const uint32_t *buf, const uint32_t *sig, uint32_t n) {
   return 1;
 }
 
-static uint32_t find_game_funcs(uint32_t pid, uint32_t vsh_entry, const uint32_t *sig,
-                                uint32_t sig_words, uint32_t *out_addrs, uint32_t max_out) {
-  static uint32_t page_buf[1024 + 8];
-  uint32_t sig_bytes = sig_words * 4u;
-  uint32_t addr, i, count = 0;
+static int32_t scan_func_range(uint32_t pid, uint32_t r_start, uint32_t r_end,
+                               const uint32_t *sig, uint32_t sig_words,
+                               uint32_t *out_addrs, uint32_t max_out,
+                               uint32_t *io_count, uint8_t skip_unmapped_64k) {
+  // 8-word tail prefix from previous contiguous page + 1024-word (4KB) page buffer
+  static uint32_t page_buf[8 + 1024];
+  uint32_t addr, i;
   uint32_t scan_end = 0;
-  static const uint32_t ranges[][2] = {
-    { 0x30000000u, 0x40000000u },
-    { 0x00010000u, 0x10000000u }
-  };
-  uint32_t r;
+  uint32_t has_prev = 0;
+  uint32_t overlap = sig_words - 1u;
+  uint32_t pages_scanned = 0;
 
-  if (sig_words > 8u || vsh_entry == 0 || max_out == 0) {
-    return 0;
-  }
-  // Scan PRX/code regions in 4KB chunks (+ 32B overlap) with 4-byte alignment.
-  // Once the first match is found in libio.sprx, narrow the tail window to +64 KB.
-  for (r = 0; r < 2u; r++) {
-    uint32_t r_end = ranges[r][1];
-    for (addr = ranges[r][0]; addr < r_end; addr += 0x1000u) {
-      uint32_t read_sz;
-      int32_t mr;
-      if (stop_requested || !running) {
-        return count;
+  for (addr = r_start; addr < r_end; addr += 0x1000u) {
+    int32_t mr;
+    uint32_t start_i;
+    uint32_t end_i = 8u + 1024u - sig_words;
+
+    if (stop_requested || !running) {
+      return 1;
+    }
+    if (scan_end != 0 && addr > scan_end) {
+      break;
+    }
+    // Yield periodically so background memory scans never starve PPU/LV2 or lag apps
+    if ((++pages_scanned & 31u) == 0) {
+      sys_timer_usleep(1000);
+    }
+    if ((mr = ps3mapi_get_proc_mem(pid, (uint64_t)addr, &page_buf[8], 0x1000u)) != 0) {
+      if ((uint32_t)mr == 0x80010003u) {
+        return -1;
       }
-      if (scan_end != 0 && addr > scan_end) {
-        break;
+      has_prev = 0;
+      if (skip_unmapped_64k && (addr & 0xFFFFu) == 0 && (addr + 0xF000u) > addr) {
+        addr += 0xF000u;
       }
-      read_sz = (addr + 0x1020u <= r_end) ? 0x1020u : 0x1000u;
-      if ((mr = ps3mapi_get_proc_mem(pid, (uint64_t)addr, page_buf, read_sz)) != 0) {
-        if ((uint32_t)mr == 0x80010003u) {
-          return count;
-        }
-        if (read_sz > 0x1000u &&
-            ps3mapi_get_proc_mem(pid, (uint64_t)addr, page_buf, 0x1000u) != 0) {
-          continue;
-        }
-        read_sz = 0x1000u;
-      }
-      {
-        uint32_t limit = (read_sz - sig_bytes) / 4u;
-        for (i = 0; i <= limit; i++) {
-          if (insn_match(page_buf[i], sig[0]) &&
-              insn_match(page_buf[i + 1u], sig[1]) &&
-              sig_match(&page_buf[i], sig, sig_words)) {
-            uint32_t hit = addr + (i * 4u);
-            if (count == 0 || hit > out_addrs[count - 1u]) {
-              out_addrs[count++] = hit;
-              if (scan_end == 0) {
-                scan_end = hit + 0x10000u;
-              }
-              if (count >= max_out) {
-                return count;
-              }
-            }
+      continue;
+    }
+    start_i = has_prev ? (8u - overlap) : 8u;
+    for (i = start_i; i <= end_i; i++) {
+      if (insn_match(page_buf[i], sig[0]) &&
+          insn_match(page_buf[i + 1u], sig[1]) &&
+          sig_match(&page_buf[i], sig, sig_words)) {
+        uint32_t hit = (uint32_t)((int32_t)addr + ((int32_t)i - 8) * 4);
+        if (*io_count == 0 || hit > out_addrs[*io_count - 1u]) {
+          out_addrs[(*io_count)++] = hit;
+          if (scan_end == 0) {
+            scan_end = hit + 0x10000u;
+          }
+          if (*io_count >= max_out) {
+            return 1;
           }
         }
       }
     }
-    if (count > 0) {
-      break;
+    for (i = 0; i < overlap; i++) {
+      page_buf[8u - overlap + i] = page_buf[8u + 1024u - overlap + i];
     }
+    has_prev = 1;
   }
-  return count;
+  return 0;
 }
 
-static uint32_t find_eboot_cave(uint32_t pid, uint32_t need_bytes) {
+static int32_t scan_eboot_exec_segments(uint32_t pid, const uint32_t *sig,
+                                        uint32_t sig_words, uint32_t *out_addrs,
+                                        uint32_t max_out, uint32_t *io_count) {
   uint8_t ehdr[64];
   uint32_t ph[14];
-  uint32_t phoff, phentsize, phnum, p, q;
-  static uint8_t probe[512];
+  uint32_t phoff, phentsize, phnum, p;
+  int32_t scanned_any = 0;
 
-  if (need_bytes > sizeof(probe)) {
-    return 0;
-  }
   if (ps3mapi_get_proc_mem(pid, 0x00010000ULL, ehdr, sizeof(ehdr)) != 0) {
     return 0;
   }
@@ -2013,49 +2017,152 @@ static uint32_t find_eboot_cave(uint32_t pid, uint32_t need_bytes) {
     uint32_t p_type, p_flags, p_vaddr, p_memsz;
     if (ps3mapi_get_proc_mem(pid, 0x00010000ULL + (uint64_t)phoff + (uint64_t)(p * 56u),
                              ph, sizeof(ph)) != 0) {
-      return 0;
+      break;
     }
     p_type  = ph[0];
     p_flags = ph[1];
     p_vaddr = ph[5];
     p_memsz = ph[11];
     if (p_type == 1u && (p_flags & 1u) != 0 && ph[4] == 0 && ph[10] == 0 &&
-        p_memsz <= 0x10000000u) {
-      uint32_t seg_end = p_vaddr + p_memsz;
-      uint32_t page_end = (seg_end + 0xFFFu) & ~0xFFFu;
-      uint32_t cave = (seg_end + 15u) & ~15u;
-      uint32_t i, all_zero = 1, overlaps = 0;
-      if (cave + need_bytes > page_end || cave + need_bytes < cave) {
-        continue;
+        p_memsz > 0 && p_memsz <= 0x04000000u) {
+      uint32_t seg_start = p_vaddr & ~0xFFFu;
+      uint32_t seg_end = (p_vaddr + p_memsz + 0xFFFu) & ~0xFFFu;
+      if (seg_end > seg_start) {
+        int32_t sr = scan_func_range(pid, seg_start, seg_end,
+                                     sig, sig_words, out_addrs, max_out, io_count, 0);
+        scanned_any = 1;
+        if (sr < 0) {
+          return -1;
+        }
+        if (*io_count > 0) {
+          return 1;
+        }
       }
-      for (q = 0; q < phnum; q++) {
-        if (q == p) {
-          continue;
-        }
-        if (ps3mapi_get_proc_mem(pid, 0x00010000ULL + (uint64_t)phoff + (uint64_t)(q * 56u),
-                                 ph, sizeof(ph)) != 0) {
-          return 0;
-        }
-        if (ph[0] == 1u && ph[4] == 0 && ph[10] == 0) {
-          uint32_t o_start = ph[5];
-          uint32_t o_end = o_start + ph[11];
-          if (cave < o_end && (cave + need_bytes) > o_start) {
-            overlaps = 1;
-            break;
+    }
+  }
+  return scanned_any ? 0 : -2;
+}
+
+static uint32_t find_game_funcs(uint32_t pid, uint32_t hint_addr, const uint32_t *sig,
+                                uint32_t sig_words, uint32_t *out_addrs, uint32_t max_out) {
+  uint32_t count = 0;
+  uint32_t win_start, win_end;
+  int32_t sr;
+
+  if (sig_words < 2u || sig_words > 8u || hint_addr == 0 || max_out == 0) {
+    return 0;
+  }
+
+  // 1. Probe 2 MB window around hint_addr first
+  win_start = (hint_addr >= 0x00100000u) ? ((hint_addr - 0x00100000u) & ~0xFFFu) : 0x00010000u;
+  win_end = (hint_addr <= 0xFFEFFFFFu) ? ((hint_addr + 0x00100000u) & ~0xFFFu) : 0xFFFFF000u;
+  if (scan_func_range(pid, win_start, win_end, sig, sig_words, out_addrs, max_out, &count, 0) != 0 ||
+      count > 0) {
+    return count;
+  }
+
+  // 2. Scan only the EBOOT's executable PT_LOAD segments (avoids 256 MB brute-force)
+  sr = scan_eboot_exec_segments(pid, sig, sig_words, out_addrs, max_out, &count);
+  if (sr < 0 || count > 0) {
+    return count;
+  }
+
+  // 3. Probe PRX space (0x30000000..0x34000000) skipping unmapped 64 KB blocks
+  scan_func_range(pid, 0x30000000u, 0x34000000u,
+                  sig, sig_words, out_addrs, max_out, &count, 1);
+  return count;
+}
+
+static int32_t probe_eboot_cave(uint32_t pid, uint32_t phoff, uint32_t phnum,
+                                uint32_t skip_p, uint32_t cave, uint32_t page_end,
+                                uint32_t need_bytes) {
+  static uint8_t probe[512];
+  uint32_t ph[14];
+  uint32_t q, i;
+
+  if (need_bytes > sizeof(probe) || cave + need_bytes > page_end || cave + need_bytes < cave) {
+    return 0;
+  }
+  for (q = 0; q < phnum; q++) {
+    if (q == skip_p) {
+      continue;
+    }
+    if (ps3mapi_get_proc_mem(pid, 0x00010000ULL + (uint64_t)phoff + (uint64_t)(q * 56u),
+                             ph, sizeof(ph)) != 0) {
+      return 0;
+    }
+    if (ph[0] == 1u && ph[4] == 0 && ph[10] == 0) {
+      uint32_t o_start = ph[5];
+      uint32_t o_end = o_start + ph[11];
+      if (cave < o_end && (cave + need_bytes) > o_start) {
+        return 0;
+      }
+    }
+  }
+  if (ps3mapi_get_proc_mem(pid, (uint64_t)cave, probe, need_bytes) != 0) {
+    return 0;
+  }
+  for (i = 0; i < need_bytes; i++) {
+    if (probe[i] != 0) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static uint32_t find_eboot_cave(uint32_t pid, uint32_t need_bytes) {
+  uint8_t ehdr[64];
+  uint32_t ph[14];
+  uint32_t phoff, phentsize, phnum, p, pass;
+
+  if (need_bytes > 512u) {
+    return 0;
+  }
+  if (ps3mapi_get_proc_mem(pid, 0x00010000ULL, ehdr, sizeof(ehdr)) != 0) {
+    return 0;
+  }
+  if (ehdr[0] != 0x7Fu || ehdr[1] != 'E' || ehdr[2] != 'L' || ehdr[3] != 'F' ||
+      ehdr[4] != 2u || ehdr[5] != 2u) {
+    return 0;
+  }
+  if (ehdr[0x20] != 0 || ehdr[0x21] != 0 || ehdr[0x22] != 0 || ehdr[0x23] != 0) {
+    return 0;
+  }
+  phoff = ((uint32_t)ehdr[0x24] << 24) | ((uint32_t)ehdr[0x25] << 16) |
+          ((uint32_t)ehdr[0x26] << 8)  |  (uint32_t)ehdr[0x27];
+  phentsize = ((uint16_t)ehdr[0x36] << 8) | (uint16_t)ehdr[0x37];
+  phnum     = ((uint16_t)ehdr[0x38] << 8) | (uint16_t)ehdr[0x39];
+  if (phentsize != 56u || phnum == 0 || phnum > 32u) {
+    return 0;
+  }
+  // Pass 0: check immediate 4KB page tail; Pass 1: fallback to 64KB aligned tail when p_align >= 64KB
+  for (pass = 0; pass < 2u; pass++) {
+    for (p = 0; p < phnum; p++) {
+      uint32_t p_type, p_flags, p_vaddr, p_memsz, p_align_hi, p_align_lo;
+      if (ps3mapi_get_proc_mem(pid, 0x00010000ULL + (uint64_t)phoff + (uint64_t)(p * 56u),
+                               ph, sizeof(ph)) != 0) {
+        return 0;
+      }
+      p_type     = ph[0];
+      p_flags    = ph[1];
+      p_vaddr    = ph[5];
+      p_memsz    = ph[11];
+      p_align_hi = ph[12];
+      p_align_lo = ph[13];
+      if (p_type == 1u && (p_flags & 1u) != 0 && ph[4] == 0 && ph[10] == 0 &&
+          p_memsz <= 0x10000000u) {
+        uint32_t seg_end = p_vaddr + p_memsz;
+        uint32_t cave = (seg_end + 15u) & ~15u;
+        uint32_t page_end;
+        if (pass == 0u) {
+          page_end = (seg_end + 0xFFFu) & ~0xFFFu;
+        } else {
+          if (p_align_hi == 0 && p_align_lo < 0x10000u) {
+            continue;
           }
+          page_end = (seg_end + 0xFFFFu) & ~0xFFFFu;
         }
-      }
-      if (overlaps) {
-        continue;
-      }
-      if (ps3mapi_get_proc_mem(pid, (uint64_t)cave, probe, need_bytes) == 0) {
-        for (i = 0; i < need_bytes; i++) {
-          if (probe[i] != 0) {
-            all_zero = 0;
-            break;
-          }
-        }
-        if (all_zero) {
+        if (probe_eboot_cave(pid, phoff, phnum, p, cave, page_end, need_bytes)) {
           return cave;
         }
       }
@@ -2164,14 +2271,21 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
   uint32_t patched_any = 0;
   int32_t r;
 
-  opd_info2 = resolve_vsh_opd((void *)cellPadGetInfo2);
-  opd_extra = resolve_vsh_opd((void *)cellPadGetDataExtra);
+  opd_info2 = (uint32_t *)getNIDfunc("sys_io", 0xA703A51DU, 0); /* cellPadGetInfo2 */
+  if (opd_info2 == NULL) {
+    opd_info2 = resolve_vsh_opd((void *)cellPadGetInfo2);
+  }
+  opd_extra = (uint32_t *)getNIDfunc("sys_io", 0x6BC09C61U, 0); /* cellPadGetDataExtra */
+  if (opd_extra == NULL) {
+    opd_extra = resolve_vsh_opd((void *)cellPadGetDataExtra);
+  }
   if (opd_info2 == NULL || opd_extra == NULL) {
     xlog("mem-spoof: failed to resolve VSH cellPad OPDs");
     return -2;
   }
   vsh_info2 = opd_info2[0];
   vsh_extra = opd_extra[0];
+  xlog_addr("mem-spoof: VSH cellPadGetInfo2 at", vsh_info2);
   memcpy(sig_info2, (const void *)(uintptr_t)vsh_info2, sizeof(sig_info2));
   memcpy(sig_extra, (const void *)(uintptr_t)vsh_extra, sizeof(sig_extra));
 
@@ -2180,7 +2294,9 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
     xlog_proc("mem-spoof: cellPadGetInfo2 not found in", name, pid);
     return -2;
   }
-  n_extra = find_game_funcs(pid, vsh_extra, sig_extra, 8u, extra_funcs, 8u);
+  n_extra = find_game_funcs(pid, info_funcs[0], sig_extra, 8u, extra_funcs, 8u);
+  xlog_code("mem-spoof: info matches found", (int32_t)n_info);
+  xlog_code("mem-spoof: extra matches found", (int32_t)n_extra);
 
   cave_words = 92u; // 2 * 34 (info) + 24 (extra) = 368 bytes
   cave = find_eboot_cave(pid, cave_words * 4u);
@@ -2192,6 +2308,7 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
     xlog_proc("mem-spoof: no EBOOT .text cave found in", name, pid);
     return -2;
   }
+  xlog_addr("mem-spoof: using EBOOT cave at", cave);
 
   memset(stub_buf, 0, sizeof(stub_buf));
   cursor = 0;
@@ -2202,6 +2319,7 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
     uint32_t stub_addr;
     uint32_t words;
     if (opd_addr == 0) {
+      xlog_addr("mem-spoof: info OPD not found for", info_funcs[k]);
       continue;
     }
     if (cursor + 34u > cave_words) {
@@ -2428,9 +2546,11 @@ static void try_auto_inject(void) {
     if (r == 0) {
       mark_injected(pids[i]);
       pending_forget(pids[i]);
+      show_msg((char *)"XPAD: DS3 Spoof Active");
     } else if (r == -2) {
       mark_spoof_failed(pids[i]);
       pending_forget(pids[i]);
+      show_msg((char *)"XPAD: DS3 Spoof Failed");
     }
     if (auto_inject_prx_enabled) {
       if (inject_log_budget > 0) {
@@ -3852,8 +3972,8 @@ static void swpro_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf, i
       (void)avg_gyr_x;
 
       // Mode A: Native PS3 SIXAXIS sensor channels (0..1023, center 512 = 0x0200)
-      data.button[CELL_PAD_BTN_OFFSET_SENSOR_X] = swpro_clamp10(512 + (-(avg_acc_y) * 113) / 4096);
-      data.button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = swpro_clamp10(512 + (-(avg_acc_x) * 113) / 4096);
+      data.button[CELL_PAD_BTN_OFFSET_SENSOR_X] = swpro_clamp10(512 + ((avg_acc_y) * 113) / 4096);
+      data.button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = swpro_clamp10(512 + ((avg_acc_x) * 113) / 4096);
       data.button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = swpro_clamp10(512 + ((avg_acc_z) * 113) / 4096);
       data.button[CELL_PAD_BTN_OFFSET_SENSOR_G] = swpro_clamp10(512 + ((avg_gyr_z) * 113) / 1429);
 

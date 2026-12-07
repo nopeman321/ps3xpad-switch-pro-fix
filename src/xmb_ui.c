@@ -124,11 +124,11 @@ static uint8_t s_has_pending_notify = 0;
 #define VSH_RSX_FB_OFF_ADDR 0x60201104UL
 
 typedef uint32_t (*paf_get_dim_fn)(void);
-typedef int32_t (*vshmain_get_coop_mode_fn)(void);
+typedef uint32_t (*vshmain_get_running_mode_fn)(void);
 
 static paf_get_dim_fn s_paf_get_disp_w = NULL;
 static paf_get_dim_fn s_paf_get_disp_h = NULL;
-static vshmain_get_coop_mode_fn s_vshmain_get_coop_mode = NULL;
+static vshmain_get_running_mode_fn s_vshmain_get_running_mode = NULL;
 static uint8_t s_paf_resolved = 0;
 static uint8_t s_rsx_paused = 0;
 
@@ -138,13 +138,14 @@ static void rsx_fifo_pause(uint8_t pause) {
 }
 
 static uint8_t xmb_ui_is_in_xmb(void) {
-  if (s_vshmain_get_coop_mode == NULL && s_ui.cb.resolve_nid != NULL) {
-    s_vshmain_get_coop_mode = (vshmain_get_coop_mode_fn)s_ui.cb.resolve_nid("vshmain", 0xAE35CF2DU, 0);
+  /* vshmain_EB757101 (GetCurrentRunningMode): 0 = XMB, non-zero = in-game/app */
+  if (s_vshmain_get_running_mode == NULL && s_ui.cb.resolve_nid != NULL) {
+    s_vshmain_get_running_mode = (vshmain_get_running_mode_fn)s_ui.cb.resolve_nid("vshmain", 0xEB757101U, 0);
   }
-  if (s_vshmain_get_coop_mode == NULL) {
+  if (s_vshmain_get_running_mode == NULL) {
     return 0; /* fail-closed */
   }
-  return (s_vshmain_get_coop_mode() == 0) ? 1 : 0;
+  return (s_vshmain_get_running_mode() == 0U) ? 1 : 0;
 }
 #endif
 

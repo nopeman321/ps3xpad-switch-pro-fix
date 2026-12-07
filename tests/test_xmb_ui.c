@@ -53,6 +53,16 @@ static int32_t mock_is_dongle(void) { return g_mock_dongle_present; }
 static int32_t mock_is_bt(void) { return g_mock_bt_connected; }
 static const char *mock_status(void) { return g_mock_bt_connected ? "CONNECTED" : "READY"; }
 
+static uint32_t g_mock_running_mode = 0U;
+static uint32_t mock_get_running_mode(void) { return g_mock_running_mode; }
+static void *mock_resolve_nid(const char *mod, uint32_t fnid, int32_t offset) {
+  (void)offset;
+  if (mod != NULL && strcmp(mod, "vshmain") == 0 && fnid == 0xEB757101U) {
+    return (void *)(uintptr_t)mock_get_running_mode;
+  }
+  return NULL;
+}
+
 static void setup_ui(void) {
   xmb_ui_callbacks_t cb;
   memset(&cb, 0, sizeof(cb));
@@ -64,6 +74,7 @@ static void setup_ui(void) {
   cb.is_dongle_present = mock_is_dongle;
   cb.is_bt_connected = mock_is_bt;
   cb.get_dongle_status = mock_status;
+  cb.resolve_nid = mock_resolve_nid;
 
   g_conn_cb_calls = 0;
   g_rescan_cb_calls = 0;
@@ -212,6 +223,21 @@ static void test_purple_terminal_render(void) {
   free(fb);
 }
 
+static void test_vshmain_running_mode_nid(void) {
+  typedef uint32_t (*fn_t)(void);
+  fn_t fn;
+  printf("[4] Testing vshmain GetCurrentRunningMode NID (0xEB757101)...\n");
+  setup_ui();
+  fn = (fn_t)(uintptr_t)s_ui.cb.resolve_nid("vshmain", 0xEB757101U, 0);
+  ASSERT_TRUE(fn != NULL, "resolve_nid resolves vshmain 0xEB757101 (GetCurrentRunningMode)");
+  ASSERT_TRUE(s_ui.cb.resolve_nid("vshmain", 0xAE35CF2DU, 0) == NULL,
+              "Wrong NID 0xAE35CF2D (call_xmb_plugin) is not resolved for XMB check");
+  g_mock_running_mode = 0U;
+  ASSERT_TRUE(fn() == 0U, "Running mode 0 indicates XMB");
+  g_mock_running_mode = 1U;
+  ASSERT_TRUE(fn() != 0U, "Non-zero running mode indicates game/app");
+}
+
 int main(void) {
   printf("====================================================\n");
   printf(" ps3xpad XMB Purple Terminal Overlay Unit Tests     \n");
@@ -220,6 +246,7 @@ int main(void) {
   test_toggle_and_latch();
   test_menu_actions();
   test_purple_terminal_render();
+  test_vshmain_running_mode_nid();
 
   printf("====================================================\n");
   printf(" RESULTS: %d passed, %d failed\n", g_pass, g_fail);

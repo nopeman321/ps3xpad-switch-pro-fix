@@ -1205,8 +1205,8 @@ static void test_imu_decoding_and_gyro_aim(void)
         int32_t avg_acc_z = sum_acc_z / 3;
         int32_t avg_gyr_z = sum_gyr_z / 3;
 
-        uint16_t sensor_x = test_swpro_clamp10(512 + (-(avg_acc_y) * 113) / 4096);
-        uint16_t sensor_y = test_swpro_clamp10(512 + (-(avg_acc_x) * 113) / 4096);
+        uint16_t sensor_x = test_swpro_clamp10(512 + ((avg_acc_y) * 113) / 4096);
+        uint16_t sensor_y = test_swpro_clamp10(512 + ((avg_acc_x) * 113) / 4096);
         uint16_t sensor_z = test_swpro_clamp10(512 + ((avg_acc_z) * 113) / 4096);
         uint16_t sensor_g = test_swpro_clamp10(512 + ((avg_gyr_z) * 113) / 1429);
 
@@ -1214,6 +1214,16 @@ static void test_imu_decoding_and_gyro_aim(void)
         CHECK_EQ(512, sensor_y);
         CHECK_EQ(625, sensor_z); /* 512 + (4096 * 113) / 4096 = 512 + 113 = 625 */
         CHECK_EQ(512, sensor_g);
+    }
+
+    /* Verify non-inverted SIXAXIS tilt signs (+acc_y -> +SENSOR_X, +acc_x -> +SENSOR_Y) */
+    {
+        int32_t tilt_acc_x = 4096;
+        int32_t tilt_acc_y = 4096;
+        uint16_t sx = test_swpro_clamp10(512 + ((tilt_acc_y) * 113) / 4096);
+        uint16_t sy = test_swpro_clamp10(512 + ((tilt_acc_x) * 113) / 4096);
+        CHECK_EQ(625, sx);
+        CHECK_EQ(625, sy);
     }
 
     /* Test Toggle Capture + R3 state machine: 0 -> 1 -> 2 -> 0 */

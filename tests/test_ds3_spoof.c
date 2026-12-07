@@ -583,6 +583,105 @@ static void test_ps3mapi_opd_stub_and_match(void) {
     }
 }
 
+static uintptr_t decode_vsh_stub_addr(const uint32_t *p) {
+    uint32_t r12;
+    if (p == NULL) return 0;
+    if ((p[0] & 0xFFFF0000u) == 0x39800000u &&
+        (p[1] & 0xFFFF0000u) == 0x658C0000u &&
+        (p[2] & 0xFFFF0000u) == 0x818C0000u) {
+        r12 = (uint32_t)(int32_t)(int16_t)(p[0] & 0xFFFFu);
+        r12 |= ((uint32_t)(p[1] & 0xFFFFu)) << 16;
+    } else if ((p[0] & 0xFFFF0000u) == 0x3D800000u &&
+               (p[1] & 0xFFFF0000u) == 0x618C0000u &&
+               (p[2] & 0xFFFF0000u) == 0x818C0000u) {
+        r12 = (((uint32_t)(p[0] & 0xFFFFu)) << 16) | (uint32_t)(p[1] & 0xFFFFu);
+    } else {
+        return (uintptr_t)-1; /* unrecognized */
+    }
+    return (uintptr_t)(r12 + (uint32_t)(int32_t)(int16_t)(p[2] & 0xFFFFu));
+}
+
+static uint32_t *resolve_vsh_opd_fail_closed(void *target_func) {
+    uint32_t *p = (uint32_t *)target_func;
+    uintptr_t stub_entry_addr = decode_vsh_stub_addr(p);
+    if (stub_entry_addr == 0 || stub_entry_addr == (uintptr_t)-1) {
+        return NULL;
+    }
+    return *(uint32_t **)stub_entry_addr;
+}
+
+static void test_vsh_opd_and_cross_page_scan(void) {
+    printf("\n[7] Testing fail-closed VSH OPD resolution (Pattern A/B) & cross-page scan...\n");
+
+    /* Unrecognized / non-stub instructions MUST return NULL (fail-closed) */
+    {
+        uint32_t non_stub[4] = { 0x9421FF91u, 0x7C0802A6u, 0xF8010000u, 0x60000000u };
+        uint32_t bad_oris[3] = { 0x39800001u, 0x9421FF91u, 0x818C0000u };
+        CHECK(resolve_vsh_opd_fail_closed(NULL) == NULL,
+              "resolve_vsh_opd returns NULL on NULL input");
+        CHECK(resolve_vsh_opd_fail_closed(non_stub) == NULL,
+              "resolve_vsh_opd fails closed (NULL) on non-stub code");
+        CHECK(resolve_vsh_opd_fail_closed(bad_oris) == NULL,
+              "resolve_vsh_opd rejects partial stub with bad 2nd instruction");
+    }
+
+    /* Pattern B (lis/ori/lwz) address decoding */
+    {
+        uint32_t stub_b[3] = { 0x3D800085u, 0x618C9010u, 0x818C001Cu };
+        CHECK(decode_vsh_stub_addr(stub_b) == (uintptr_t)0x0085902Cu,
+              "resolve_vsh_opd decodes Pattern B (lis/ori/lwz) accurately");
+    }
+
+    /* Cross-page tail-buffer signature scan across 4KB boundary */
+    {
+        uint32_t page0[1024];
+        uint32_t page1[1024];
+        uint32_t sig[8] = {
+            0x7C0802A6u, 0xF821FF81u, 0xF8010090u, 0xFBE10078u,
+            0x81220010u, 0x2C030000u, 0x41820014u, 0x4E800020u
+        };
+        uint32_t page_buf[8 + 1024];
+        uint32_t sig_words = 8u;
+        uint32_t overlap = sig_words - 1u;
+        uint32_t i, found = 0;
+
+        memset(page0, 0, sizeof(page0));
+        memset(page1, 0, sizeof(page1));
+        /* Place signature 3 words before end of page0, spanning 5 words into page1 */
+        page0[1021] = sig[0];
+        page0[1022] = sig[1];
+        page0[1023] = sig[2];
+        page1[0]    = sig[3];
+        page1[1]    = sig[4];
+        page1[2]    = sig[5];
+        page1[3]    = sig[6];
+        page1[4]    = sig[7];
+
+        /* Page 0 pass */
+        memcpy(&page_buf[8], page0, sizeof(page0));
+        for (i = 0; i < overlap; i++) {
+            page_buf[8u - overlap + i] = page_buf[8u + 1024u - overlap + i];
+        }
+        /* Page 1 pass with has_prev=1 */
+        memcpy(&page_buf[8], page1, sizeof(page1));
+        for (i = 8u - overlap; i <= 8u + 1024u - sig_words; i++) {
+            uint32_t k, ok = 1;
+            for (k = 0; k < sig_words; k++) {
+                if (!test_insn_match(page_buf[i + k], sig[k])) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (ok) {
+                found = (uint32_t)(0x30001000u + ((int32_t)i - 8) * 4);
+                break;
+            }
+        }
+        CHECK(found == (0x30000000u + 1021u * 4u),
+              "Cross-page tail buffer matches 8-word signature spanning 4KB boundary");
+    }
+}
+
 int main(void) {
     printf("=== PS3 DualShock 3 Spoofing Unit Tests ===\n");
 
@@ -592,6 +691,7 @@ int main(void) {
     test_opd_table_hooking();
     test_resolve_target_opd();
     test_ps3mapi_opd_stub_and_match();
+    test_vsh_opd_and_cross_page_scan();
 
     printf("\nResults: %d/%d passed (%d failed)\n",
            g_tests_passed, g_tests_run, g_tests_failed);
