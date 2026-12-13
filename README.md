@@ -1,6 +1,7 @@
 # ps3xpad — Nintendo Switch Pro Controller support for PS3
 
 [![CI](https://github.com/nopeman321/ps3xpad-switch-pro-fix/actions/workflows/ci.yml/badge.svg)](https://github.com/nopeman321/ps3xpad-switch-pro-fix/actions/workflows/ci.yml)
+[![Donate](https://img.shields.io/badge/Donate-PayPal-00457C?logo=paypal&logoColor=white)](https://paypal.me/nopeman321)
 
 `xpad.sprx` is a VSH plugin for PS3 (CFW / HFW with PS3HEN / webMAN MOD) that registers USB
 gamepads with the system through the `cellUsbd` LDD interface, so games and the XMB see
