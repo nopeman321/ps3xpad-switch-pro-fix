@@ -236,9 +236,27 @@ static void write_opd(uint32_t *dst_opd, uint32_t entry, uint32_t toc) {
   __asm__ __volatile__("sync" ::: "memory");
 }
 
+static int32_t g_started = 0;
+
+// Detect whether mem_spoof_process() in xpad.sprx already redirected this OPD
+// to one of our EBOOT .text cave stubs so we never double-hook or clobber it.
+static int32_t is_mem_spoof_stub(uint32_t entry) {
+  const uint32_t *p;
+  if (entry < 0x00010000u || entry >= 0x80000000u || (entry & 3u) != 0) {
+    return 0;
+  }
+  p = (const uint32_t *)(uintptr_t)entry;
+  if (p[0] == 0x7C0802A6u && p[1] == 0xF821FF81u &&
+      p[2] == 0xF8010090u && p[3] == 0xFBE10078u &&
+      (p[4] == 0x7C7F1B78u || p[4] == 0x7C9F2378u)) {
+    return 1;
+  }
+  return 0;
+}
+
 // Install a PPC64 OPD detour. Returns 0 on success, -1 on failure.
 // Fails closed: on any error the target OPD is left untouched.
-static int32_t install_pad_hook(pad_hook_t *h, void *target_func, void *hook_func) {
+static int32_t install_pad_hook(pad_hook_t *h, void *target_func, void *hook_func, int32_t skip_if_spoofed) {
   uint32_t *tgt_opd, *hook_opd;
 
   if (h == NULL || target_func == NULL || hook_func == NULL) {
@@ -253,8 +271,14 @@ static int32_t install_pad_hook(pad_hook_t *h, void *target_func, void *hook_fun
   if (tgt_opd == NULL || hook_opd == NULL) {
     return -1;
   }
+  if ((uint32_t)(uintptr_t)tgt_opd < 0x00010000u || (uint32_t)(uintptr_t)tgt_opd >= 0x80000000u) {
+    return -1;
+  }
   if (tgt_opd[0] == 0 || tgt_opd[1] == 0 || hook_opd[0] == 0 || hook_opd[1] == 0) {
     return -1;
+  }
+  if (skip_if_spoofed && is_mem_spoof_stub(tgt_opd[0])) {
+    return 0;
   }
 
   h->target_opd  = tgt_opd;
@@ -360,9 +384,13 @@ int xpad_game_start(uint64_t arg) {
   sys_mutex_attribute_t mattr;
   (void)arg;
 
+  if (g_started) {
+    return SYS_PRX_NO_RESIDENT;
+  }
   if (xpad_game_is_in_vsh()) {
     return SYS_PRX_NO_RESIDENT;
   }
+  g_started = 1;
 
   memset(g_have_last, 0, sizeof(g_have_last));
   sys_mutex_attribute_initialize(mattr);
@@ -371,9 +399,11 @@ int xpad_game_start(uint64_t arg) {
   // connect lazily on the first actuator change (rumble_send), so load order
   // versus the VSH driver does not matter. Install the hooks now; each hook
   // fails closed independently if its target cannot be patched.
-  install_pad_hook(&g_setActDirect_hook, (void *)cellPadSetActDirect, (void *)hook_padSetActDirect);
-  install_pad_hook(&g_getInfo2_hook, (void *)cellPadGetInfo2, (void *)hook_padGetInfo2);
-  install_pad_hook(&g_getDataExtra_hook, (void *)cellPadGetDataExtra, (void *)hook_padGetDataExtra);
+  if (g_send_mutex_ok) {
+    install_pad_hook(&g_setActDirect_hook, (void *)cellPadSetActDirect, (void *)hook_padSetActDirect, 0);
+  }
+  install_pad_hook(&g_getInfo2_hook, (void *)cellPadGetInfo2, (void *)hook_padGetInfo2, 1);
+  install_pad_hook(&g_getDataExtra_hook, (void *)cellPadGetDataExtra, (void *)hook_padGetDataExtra, 1);
 
   return SYS_PRX_RESIDENT;
 }
@@ -397,5 +427,6 @@ int xpad_game_stop(void) {
     sys_mutex_destroy(g_send_mutex);
     g_send_mutex_ok = 0;
   }
+  g_started = 0;
   return SYS_PRX_STOP_OK;
 }

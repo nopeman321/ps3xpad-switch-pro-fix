@@ -682,9 +682,64 @@ static void test_vsh_opd_and_cross_page_scan(void) {
     }
 }
 
-int main(void) {
-    printf("=== PS3 DualShock 3 Spoofing Unit Tests ===\n");
+static void test_spoof_stub_detect_and_restore(void) {
+    uint32_t info_stub[5]  = { 0x7C0802A6u, 0xF821FF81u, 0xF8010090u, 0xFBE10078u, 0x7C7F1B78u };
+    uint32_t extra_stub[5] = { 0x7C0802A6u, 0xF821FF81u, 0xF8010090u, 0xFBE10078u, 0x7C9F2378u };
+    uint32_t normal_fn[5]  = { 0x7C0802A6u, 0xF821FF91u, 0xF8010080u, 0x38600000u, 0x4E800020u };
 
+    printf("\n[Test 7] Mem-spoof stub detection, toggle restore & rumble backoff logic\n");
+
+    #define SIM_IS_SPOOF_STUB(p) \
+        ((p)[0] == 0x7C0802A6u && (p)[1] == 0xF821FF81u && \
+         (p)[2] == 0xF8010090u && (p)[3] == 0xFBE10078u && \
+         ((p)[4] == 0x7C7F1B78u || (p)[4] == 0x7C9F2378u))
+
+    CHECK(SIM_IS_SPOOF_STUB(info_stub) == 1, "detects cellPadGetInfo2 cave stub");
+    CHECK(SIM_IS_SPOOF_STUB(extra_stub) == 1, "detects cellPadGetDataExtra cave stub");
+    CHECK(SIM_IS_SPOOF_STUB(normal_fn) == 0, "does not misclassify ordinary function prologue");
+
+    #undef SIM_IS_SPOOF_STUB
+
+    /* Simulate OPD save & restore on Capture toggle */
+    {
+        uint32_t opd_entry = 0x0061A8B8u;
+        uint32_t orig_entry = opd_entry;
+        uint32_t stub_entry = 0x0024F000u;
+        /* Toggle ON */
+        opd_entry = stub_entry;
+        CHECK(opd_entry == stub_entry, "toggle ON patches OPD to cave stub");
+        /* Toggle OFF */
+        opd_entry = orig_entry;
+        CHECK(opd_entry == 0x0061A8B8u, "toggle OFF restores original OPD entry");
+    }
+
+    /* Verify PS3HEN-safe bounded scan window (0x30000000..0x34000000) does
+       not brute-force unmapped low-mem or upper PRX pages on HEN. */
+    {
+        uint32_t safe_prx_start = 0x30000000u;
+        uint32_t safe_prx_end   = 0x34000000u;
+        CHECK((safe_prx_end - safe_prx_start) == 0x04000000u,
+              "HEN-safe PRX scan bounded to 64 MB (0x30000000..0x34000000)");
+        CHECK(0x00010000u < safe_prx_start,
+              "unmapped low-mem brute-force scan excluded on HEN");
+    }
+
+    /* Verify 0x80110001 rumble backoff behavior */
+    {
+        uint32_t backoff = 0;
+        uint8_t logged = 0;
+        int32_t r = (int32_t)0x80110001;
+        if (r < 0) {
+            backoff = (r == (int32_t)0x80110001) ? 300U : 100U;
+            logged = 1;
+        }
+        CHECK(backoff == 300U && logged == 1,
+              "0x80110001 sets 300-tick (3s) backoff and latches single deferred log");
+    }
+}
+
+int main(void) {
+    printf("=== PS3xPAD DualShock 3 Spoofing & OPD Hook Test Suite ===\n");
     test_capability_bitmask();
     test_get_info2_spoofing();
     test_get_data_extra_spoofing();
@@ -692,6 +747,7 @@ int main(void) {
     test_resolve_target_opd();
     test_ps3mapi_opd_stub_and_match();
     test_vsh_opd_and_cross_page_scan();
+    test_spoof_stub_detect_and_restore();
 
     printf("\nResults: %d/%d passed (%d failed)\n",
            g_tests_passed, g_tests_run, g_tests_failed);

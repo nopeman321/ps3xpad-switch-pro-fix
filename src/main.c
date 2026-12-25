@@ -155,6 +155,8 @@
 #define XPAD_GAME_SPRX_PATH "/dev_hdd0/plugins/xpad_game.sprx"
 // existence of this file enables auto-injection (see LOADER-WEDGE FIX above)
 #define XPAD_INJECT_OPT_IN_PATH "/dev_hdd0/plugins/xpad_auto_inject.txt"
+// existence of this file enables automatic PS3MAPI DS3 spoofing on boot
+#define XPAD_AUTO_SPOOF_OPT_IN_PATH "/dev_hdd0/plugins/xpad_auto_spoof.txt"
 
 #if XPAD_AUTO_INJECT
 // Cobra/Mamba syscall-8 dispatch and PS3MAPI opcodes (see TODO.md section 8).
@@ -164,7 +166,11 @@
 #define PS3MAPI_OPCODE_GET_PROC_NAME_BY_PID 0x0022ULL
 #define PS3MAPI_OPCODE_GET_PROC_MEM        0x0031ULL
 #define PS3MAPI_OPCODE_SET_PROC_MEM        0x0032ULL
+#define PS3MAPI_OPCODE_GET_ALL_PROC_MODULE_PID 0x0041ULL
+#define PS3MAPI_OPCODE_GET_PROC_MODULE_NAME    0x0042ULL
+#define PS3MAPI_OPCODE_GET_PROC_MODULE_FILENAME 0x0043ULL
 #define PS3MAPI_OPCODE_LOAD_PROC_MODULE    0x0044ULL
+#define PS3MAPI_OPCODE_GET_PROC_MODULE_SEGMENTS 0x0048ULL
 #define PS3MAPI_MAX_PROC 16 // == Mamba MAX_PROCESS; kernel fills exactly this many
 #endif
 #define MAX_EXTRA_DEV_NUM 24
@@ -463,6 +469,8 @@ typedef struct xpad_unit {
   int16_t swpro_gyr_bias_z;    /* Auto-calibration resting bias Z */
   uint8_t last_rumble_l;         /* Last left rumble value for BT keepalive */
   uint8_t last_rumble_r;         /* Last right rumble value for BT keepalive */
+  uint32_t rumble_err_backoff_ticks; /* Suppresses USB rumble retries after 0x80110001 / error */
+  uint8_t rumble_err_logged;     /* Logs once per consecutive rumble failure streak */
 
   /* Buffer for interrupt transfer */
   unsigned char data[0];
@@ -823,7 +831,11 @@ static void xlog_init(void) {
   cellFsClose(fd);
   log_t0 = time_now_usec();
   log_ok = 1;
+#ifndef XPAD_RELEASE_BUILD
+  xlog("xpad debug log start (built " __DATE__ " " __TIME__ "; timestamps: seconds since plugin start)");
+#else
   xlog("xpad debug log start (timestamps: seconds since plugin start)");
+#endif
 }
 
 void xlog(const char *text) {
@@ -1805,6 +1817,30 @@ static int32_t ps3mapi_set_proc_mem(uint32_t pid, uint64_t addr, const void *buf
   return (int32_t)p1;
 }
 
+static int32_t ps3mapi_get_all_proc_modules(uint32_t pid, uint32_t *mod_ids) {
+  system_call_4(8, (uint64_t)SYSCALL8_OPCODE_PS3MAPI, (uint64_t)PS3MAPI_OPCODE_GET_ALL_PROC_MODULE_PID,
+                (uint64_t)(uint32_t)pid, (uint64_t)(uintptr_t)mod_ids);
+  return (int32_t)p1;
+}
+
+static void ps3mapi_get_proc_module_name(uint32_t pid, uint32_t mod_id, char *name) {
+  memset(name, 0, 32);
+  system_call_5(8, (uint64_t)SYSCALL8_OPCODE_PS3MAPI, (uint64_t)PS3MAPI_OPCODE_GET_PROC_MODULE_NAME,
+                (uint64_t)(uint32_t)pid, (uint64_t)mod_id, (uint64_t)(uintptr_t)name);
+}
+
+static void ps3mapi_get_proc_module_filename(uint32_t pid, uint32_t mod_id, char *filename) {
+  memset(filename, 0, SYS_PRX_MODULE_FILENAME_SIZE);
+  system_call_5(8, (uint64_t)SYSCALL8_OPCODE_PS3MAPI, (uint64_t)PS3MAPI_OPCODE_GET_PROC_MODULE_FILENAME,
+                (uint64_t)(uint32_t)pid, (uint64_t)mod_id, (uint64_t)(uintptr_t)filename);
+}
+
+static int32_t ps3mapi_get_proc_module_segments(uint32_t pid, int32_t mod_id, sys_prx_module_info_t *info) {
+  system_call_5(8, (uint64_t)SYSCALL8_OPCODE_PS3MAPI, (uint64_t)PS3MAPI_OPCODE_GET_PROC_MODULE_SEGMENTS,
+                (uint64_t)(uint32_t)pid, (uint64_t)(int64_t)mod_id, (uint64_t)(uint32_t)(uintptr_t)info);
+  return (int32_t)p1;
+}
+
 // ---------------------------------------------------------------------------
 // PS3MAPI in-memory DS3 spoofing (GET_PROC_MEM / SET_PROC_MEM)
 //
@@ -1813,8 +1849,17 @@ static int32_t ps3mapi_set_proc_mem(uint32_t pid, uint64_t addr, const void *buf
 // libio.sprx via PS3MAPI GET_PROC_MEM / SET_PROC_MEM.
 // ---------------------------------------------------------------------------
 static uint8_t auto_inject_prx_enabled = 0;
+static uint8_t auto_spoof_enabled = 0;
 static volatile uint32_t g_active_game_pid = 0;
 static volatile uint8_t g_manual_spoof_req = 0;
+static volatile uint8_t g_cap_dbg_pending = 0;
+static uint8_t g_cap_dbg_rpt = 0;
+static uint8_t g_cap_dbg_b0 = 0;
+static uint8_t g_cap_dbg_b1 = 0;
+static uint8_t g_cap_dbg_b2 = 0;
+static volatile uint32_t g_cap_hold_ticks = 0;
+static volatile uint8_t g_cap_hold_fired = 0;
+static volatile uint64_t g_last_manual_spoof_usec = 0;
 static volatile uint8_t stop_requested = 0;
 static uint32_t s_pending_ui_nav = 0;
 static uint8_t s_has_pending_ui_nav = 0;
@@ -1834,7 +1879,8 @@ static uint8_t is_in_xmb(void) {
   return (s_vshmain_get_running_mode() == 0U) ? 1 : 0;
 }
 
-static void swpro_handle_capture_btn(XPAD_UNIT_t *unit, uint8_t star_now) {
+static void swpro_handle_capture_btn_raw(XPAD_UNIT_t *unit, uint8_t star_now,
+                                         uint8_t rpt_id, uint8_t b0, uint8_t b1, uint8_t b2) {
   if (unit == NULL) {
     return;
   }
@@ -1843,9 +1889,13 @@ static void swpro_handle_capture_btn(XPAD_UNIT_t *unit, uint8_t star_now) {
       if (xmb_ui_is_open()) {
         xmb_ui_close();
       }
-      if (g_active_game_pid != 0) {
-        g_manual_spoof_req = 1;
-      }
+      g_cap_dbg_rpt = rpt_id;
+      g_cap_dbg_b0 = b0;
+      g_cap_dbg_b1 = b1;
+      g_cap_dbg_b2 = b2;
+      g_cap_dbg_pending = 1;
+      g_cap_hold_ticks = 1;
+      g_cap_hold_fired = 0;
     } else {
       uint8_t was_open = xmb_ui_is_open();
       xmb_ui_toggle();
@@ -1853,6 +1903,18 @@ static void swpro_handle_capture_btn(XPAD_UNIT_t *unit, uint8_t star_now) {
         unit->swpro_post_close_guard = 1;
       }
     }
+  } else if (star_now) {
+    /* In-game DS3 spoof requires a deliberate ~1.0s hold (avoiding spurious
+       single-frame/button-glitch triggers on PS3HEN). */
+    if (!is_in_xmb() && !g_cap_hold_fired) {
+      if (++g_cap_hold_ticks >= 60U) {
+        g_cap_hold_fired = 1;
+        g_manual_spoof_req = 1;
+      }
+    }
+  } else {
+    g_cap_hold_ticks = 0;
+    g_cap_hold_fired = 0;
   }
   unit->swpro_star_prev = star_now;
 }
@@ -2061,13 +2123,15 @@ static uint32_t find_game_funcs(uint32_t pid, uint32_t hint_addr, const uint32_t
     return count;
   }
 
-  // 2. Scan only the EBOOT's executable PT_LOAD segments (avoids 256 MB brute-force)
+  // 2. Scan only the EBOOT's executable PT_LOAD segments
   sr = scan_eboot_exec_segments(pid, sig, sig_words, out_addrs, max_out, &count);
   if (sr < 0 || count > 0) {
     return count;
   }
 
-  // 3. Probe PRX space (0x30000000..0x34000000) skipping unmapped 64 KB blocks
+  // 3. Bounded PRX scan (0x30000000..0x34000000) skipping unmapped 64 KB blocks.
+  //    Do NOT brute-force 0x00010000..0x10000000 / 0x34000000..0x40000000 on
+  //    PS3HEN: thousands of unmapped GET_PROC_MEM probes can panic LV2.
   scan_func_range(pid, 0x30000000u, 0x34000000u,
                   sig, sig_words, out_addrs, max_out, &count, 1);
   return count;
@@ -2171,10 +2235,8 @@ static uint32_t find_eboot_cave(uint32_t pid, uint32_t need_bytes) {
   return 0;
 }
 
-static uint32_t find_opd_entry(uint32_t pid, uint32_t func_addr) {
+static uint32_t find_opd_entry_range(uint32_t pid, uint32_t start, uint32_t end, uint32_t func_addr) {
   static uint32_t buf[1024];
-  uint32_t start = func_addr & ~0xFFFu;
-  uint32_t end = start + 0x00200000u;
   uint32_t addr, i;
 
   for (addr = start; addr < end; addr += 0x1000u) {
@@ -2192,6 +2254,78 @@ static uint32_t find_opd_entry(uint32_t pid, uint32_t func_addr) {
     }
   }
   return 0;
+}
+
+static uint32_t find_opd_entry(uint32_t pid, uint32_t func_addr) {
+  uint32_t start = func_addr & ~0xFFFu;
+  return find_opd_entry_range(pid, start, start + 0x00200000u, func_addr);
+}
+
+static int32_t find_libio_segments(uint32_t pid, uint32_t *out_text_base, uint32_t *out_text_end,
+                                   uint32_t *out_data_base, uint32_t *out_data_end) {
+  static uint32_t mod_ids[64];
+  static char mname[32];
+  static char mfile[SYS_PRX_MODULE_FILENAME_SIZE];
+  static sys_prx_segment_info_t segs[10];
+  static sys_prx_module_info_t minfo;
+  uint32_t mi;
+
+  *out_text_base = 0;
+  *out_text_end = 0;
+  *out_data_base = 0;
+  *out_data_end = 0;
+
+  memset(mod_ids, 0, sizeof(mod_ids));
+  if (ps3mapi_get_all_proc_modules(pid, mod_ids) != 0) {
+    return -1;
+  }
+  for (mi = 0; mi < 64u; mi++) {
+    if (mod_ids[mi] == 0) {
+      continue;
+    }
+    ps3mapi_get_proc_module_name(pid, mod_ids[mi], mname);
+    ps3mapi_get_proc_module_filename(pid, mod_ids[mi], mfile);
+    mname[sizeof(mname) - 1] = 0;
+    mfile[sizeof(mfile) - 1] = 0;
+    if (strstr(mfile, "libio.sprx") != NULL || strcmp(mname, "sys_io") == 0) {
+      int32_t mr;
+      uint32_t si;
+      xlog_proc("mem-spoof: found module", mfile[0] ? mfile : mname, mod_ids[mi]);
+      memset(&minfo, 0, sizeof(minfo));
+      memset(segs, 0, sizeof(segs));
+      memset(mfile, 0, sizeof(mfile));
+      minfo.size = sizeof(minfo);
+      minfo.filename = mfile;
+      minfo.filename_size = sizeof(mfile); /* 512 = SYS_PRX_MODULE_FILENAME_SIZE (matches webMAN) */
+      minfo.segments = segs;
+      minfo.segments_num = sizeof(segs) / sizeof(segs[0]); /* 10 (matches webMAN) */
+      mr = ps3mapi_get_proc_module_segments(pid, (int32_t)mod_ids[mi], &minfo);
+      if (mr != 0) {
+        xlog_code("mem-spoof: GET_PROC_MODULE_SEGMENTS failed", mr);
+        return mr;
+      }
+      xlog_code("mem-spoof: libio segments_num", (int32_t)minfo.segments_num);
+      for (si = 0; si < minfo.segments_num && si < 10u; si++) {
+        uint32_t sbase = (uint32_t)segs[si].base;
+        uint32_t smem  = (uint32_t)segs[si].memsz;
+        uint32_t send  = (sbase + smem + 0xFFFu) & ~0xFFFu;
+        xlog_addr("mem-spoof: libio seg base", sbase);
+        xlog_addr("mem-spoof: libio seg size", smem);
+        if (sbase == 0 || smem == 0 || send <= sbase) {
+          continue;
+        }
+        if (*out_text_base == 0) {
+          *out_text_base = sbase & ~0xFFFu;
+          *out_text_end = send;
+        } else if (*out_data_base == 0) {
+          *out_data_base = sbase & ~0xFFFu;
+          *out_data_end = send;
+        }
+      }
+      return (*out_text_base != 0) ? 0 : -2;
+    }
+  }
+  return -2;
 }
 
 static uint32_t emit_getinfo2_opd_stub(uint32_t *out, uint32_t orig_func) {
@@ -2260,6 +2394,64 @@ static uint32_t emit_getdataextra_opd_stub(uint32_t *out, uint32_t orig_func) {
   return 24u;
 }
 
+#define SPOOF_MAX_SAVED_OPDS 6
+typedef struct {
+  uint32_t pid;
+  uint32_t count;
+  uint32_t opd_addr[SPOOF_MAX_SAVED_OPDS];
+  uint32_t orig_entry[SPOOF_MAX_SAVED_OPDS];
+} spoof_save_t;
+
+static spoof_save_t g_spoof_saves[PS3MAPI_MAX_PROC];
+
+static spoof_save_t *spoof_save_slot(uint32_t pid, int32_t create) {
+  int32_t i, free_idx = -1;
+  for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
+    if (g_spoof_saves[i].pid == pid && pid != 0) {
+      return &g_spoof_saves[i];
+    }
+    if (free_idx < 0 && g_spoof_saves[i].pid == 0) {
+      free_idx = i;
+    }
+  }
+  if (create && free_idx >= 0) {
+    memset(&g_spoof_saves[free_idx], 0, sizeof(g_spoof_saves[free_idx]));
+    g_spoof_saves[free_idx].pid = pid;
+    return &g_spoof_saves[free_idx];
+  }
+  return NULL;
+}
+
+static void spoof_save_forget(uint32_t pid) {
+  int32_t i;
+  for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
+    if (g_spoof_saves[i].pid == pid) {
+      memset(&g_spoof_saves[i], 0, sizeof(g_spoof_saves[i]));
+    }
+  }
+}
+
+static int32_t mem_unspoof_process(uint32_t pid, const char *name) {
+  spoof_save_t *sv = spoof_save_slot(pid, 0);
+  uint32_t k, restored = 0;
+  int32_t r;
+
+  if (sv == NULL || sv->count == 0) {
+    return -2;
+  }
+  for (k = 0; k < sv->count; k++) {
+    r = ps3mapi_set_proc_mem(pid, (uint64_t)sv->opd_addr[k], &sv->orig_entry[k], 4u);
+    if (r == 0) {
+      restored++;
+    } else {
+      xlog_code("mem-spoof: restore OPD failed", r);
+    }
+  }
+  xlog_proc("mem-spoof: restored OPDs in", name, pid);
+  spoof_save_forget(pid);
+  return restored > 0 ? 0 : -1;
+}
+
 static int32_t mem_spoof_process(uint32_t pid, const char *name) {
   uint32_t *opd_info2, *opd_extra;
   uint32_t vsh_info2, vsh_extra;
@@ -2269,6 +2461,7 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
   uint32_t cave, cave_words, cursor;
   uint32_t stub_buf[128]; // max 512 bytes
   uint32_t patched_any = 0;
+  spoof_save_t *sv;
   int32_t r;
 
   opd_info2 = (uint32_t *)getNIDfunc("sys_io", 0xA703A51DU, 0); /* cellPadGetInfo2 */
@@ -2289,12 +2482,34 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
   memcpy(sig_info2, (const void *)(uintptr_t)vsh_info2, sizeof(sig_info2));
   memcpy(sig_extra, (const void *)(uintptr_t)vsh_extra, sizeof(sig_extra));
 
-  n_info = find_game_funcs(pid, vsh_info2, sig_info2, 8u, info_funcs, 4u);
+  uint32_t libio_text_base = 0, libio_text_end = 0;
+  uint32_t libio_data_base = 0, libio_data_end = 0;
+  n_info = 0;
+  n_extra = 0;
+
+  if (find_libio_segments(pid, &libio_text_base, &libio_text_end,
+                          &libio_data_base, &libio_data_end) == 0) {
+    scan_func_range(pid, libio_text_base, libio_text_end,
+                    sig_info2, 8u, info_funcs, 4u, &n_info, 0);
+    if (n_info > 0) {
+      scan_func_range(pid, libio_text_base, libio_text_end,
+                      sig_extra, 8u, extra_funcs, 8u, &n_extra, 0);
+    }
+  }
+  if (n_info == 0) {
+    n_info = find_game_funcs(pid, vsh_info2, sig_info2, 8u, info_funcs, 4u);
+    if (n_info > 0) {
+      n_extra = find_game_funcs(pid, info_funcs[0], sig_extra, 8u, extra_funcs, 8u);
+    }
+  }
   if (n_info == 0) {
     xlog_proc("mem-spoof: cellPadGetInfo2 not found in", name, pid);
+    xlog_addr("mem-spoof: sig[0]", sig_info2[0]);
+    xlog_addr("mem-spoof: sig[1]", sig_info2[1]);
+    xlog_addr("mem-spoof: sig[2]", sig_info2[2]);
+    xlog_addr("mem-spoof: sig[3]", sig_info2[3]);
     return -2;
   }
-  n_extra = find_game_funcs(pid, info_funcs[0], sig_extra, 8u, extra_funcs, 8u);
   xlog_code("mem-spoof: info matches found", (int32_t)n_info);
   xlog_code("mem-spoof: extra matches found", (int32_t)n_extra);
 
@@ -2312,10 +2527,19 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
 
   memset(stub_buf, 0, sizeof(stub_buf));
   cursor = 0;
+  sv = spoof_save_slot(pid, 1);
+  if (sv != NULL) {
+    sv->count = 0;
+  }
 
   // Patch OPDs for all matched info functions (cellPadPeriphGetInfo + cellPadGetInfo2)
   for (k = 0; k < n_info; k++) {
-    uint32_t opd_addr = find_opd_entry(pid, info_funcs[k]);
+    uint32_t opd_addr = (libio_data_base != 0)
+                          ? find_opd_entry_range(pid, libio_data_base, libio_data_end, info_funcs[k])
+                          : 0;
+    if (opd_addr == 0) {
+      opd_addr = find_opd_entry(pid, info_funcs[k]);
+    }
     uint32_t stub_addr;
     uint32_t words;
     if (opd_addr == 0) {
@@ -2334,6 +2558,11 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
     if ((r = ps3mapi_set_proc_mem(pid, (uint64_t)opd_addr, &stub_addr, 4u)) < 0) {
       xlog_code("mem-spoof: SET_PROC_MEM OPD failed", r);
       return r;
+    }
+    if (sv != NULL && sv->count < SPOOF_MAX_SAVED_OPDS) {
+      sv->opd_addr[sv->count] = opd_addr;
+      sv->orig_entry[sv->count] = info_funcs[k];
+      sv->count++;
     }
     xlog_addr("mem-spoof: patched info OPD at", opd_addr);
     xlog_addr("mem-spoof: -> stub at", stub_addr);
@@ -2356,7 +2585,12 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
     if (!is_extra) {
       continue;
     }
-    opd_addr = find_opd_entry(pid, extra_funcs[k]);
+    opd_addr = (libio_data_base != 0)
+                 ? find_opd_entry_range(pid, libio_data_base, libio_data_end, extra_funcs[k])
+                 : 0;
+    if (opd_addr == 0) {
+      opd_addr = find_opd_entry(pid, extra_funcs[k]);
+    }
     if (opd_addr == 0 || cursor + 24u > cave_words) {
       break;
     }
@@ -2364,6 +2598,11 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
     words = emit_getdataextra_opd_stub(&stub_buf[cursor], extra_funcs[k]);
     if ((r = ps3mapi_set_proc_mem(pid, (uint64_t)stub_addr, &stub_buf[cursor], words * 4u)) == 0 &&
         (r = ps3mapi_set_proc_mem(pid, (uint64_t)opd_addr, &stub_addr, 4u)) == 0) {
+      if (sv != NULL && sv->count < SPOOF_MAX_SAVED_OPDS) {
+        sv->opd_addr[sv->count] = opd_addr;
+        sv->orig_entry[sv->count] = extra_funcs[k];
+        sv->count++;
+      }
       xlog_addr("mem-spoof: patched extra OPD at", opd_addr);
       cursor += words;
       patched_any = 1;
@@ -2371,6 +2610,9 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
     break;
   }
 
+  if (!patched_any && sv != NULL) {
+    spoof_save_forget(pid);
+  }
   return patched_any ? 0 : -2;
 }
 
@@ -2417,6 +2659,16 @@ static void clear_spoof_failed(uint32_t pid) {
 
 static int32_t already_injected(uint32_t pid) {
   return pid_in_list(pid, injected_pids);
+}
+
+static void forget_injected(uint32_t pid) {
+  int32_t i;
+
+  for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
+    if (injected_pids[i] == pid) {
+      injected_pids[i] = 0;
+    }
+  }
 }
 
 static void mark_injected(uint32_t pid) {
@@ -2472,8 +2724,15 @@ static void try_auto_inject(void) {
   uint32_t pids[PS3MAPI_MAX_PROC];
   char name[256]; // generous: PS3MAPI writes the process self-path here
   int32_t i, r, age;
+  uint8_t manual_req = g_manual_spoof_req;
 
   if (ps3mapi_disabled) {
+    return;
+  }
+  /* When both auto-spoof and auto-inject are off (the safe default for
+     Evilnat CFW + Cobra NTFS), issue zero PS3MAPI syscalls until the user
+     explicitly presses Capture in-game. */
+  if (!auto_spoof_enabled && !auto_inject_prx_enabled && !manual_req) {
     return;
   }
 
@@ -2494,6 +2753,7 @@ static void try_auto_inject(void) {
   // can be injected again next time
   for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
     if (injected_pids[i] != 0 && !pid_in_list(injected_pids[i], pids)) {
+      spoof_save_forget(injected_pids[i]);
       injected_pids[i] = 0;
     }
     // a candidate that exited before it settled (e.g. multiMAN's prepNTFS /
@@ -2524,6 +2784,9 @@ static void try_auto_inject(void) {
       continue;
     }
     found_game_pid = pids[i];
+    if (!auto_spoof_enabled && !auto_inject_prx_enabled) {
+      continue;
+    }
     // Do NOT inject a process the first time we see it. Injecting into a game
     // that is still booting hangs the kernel prx loader (the launch freeze -
     // see the XPAD_AUTO_INJECT note above). Age the candidate instead and only
@@ -2532,25 +2795,27 @@ static void try_auto_inject(void) {
     if (age < XPAD_INJECT_SETTLE_POLLS) {
       continue;
     }
-    if (inject_log_budget > 0) {
-      inject_log_budget--;
-      xlog_proc("mem-spoof: patching DS3 spoof in", name, pids[i]);
-    }
-    r = mem_spoof_process(pids[i], name);
-    if ((uint32_t)r == 0x80010003u) {
-      xlog("mem-spoof: Syscall 8 / PS3MAPI disabled, disabling");
-      ps3mapi_disabled = 1;
-      g_active_game_pid = 0;
-      return;
-    }
-    if (r == 0) {
-      mark_injected(pids[i]);
-      pending_forget(pids[i]);
-      show_msg((char *)"XPAD: DS3 Spoof Active");
-    } else if (r == -2) {
-      mark_spoof_failed(pids[i]);
-      pending_forget(pids[i]);
-      show_msg((char *)"XPAD: DS3 Spoof Failed");
+    if (auto_spoof_enabled) {
+      if (inject_log_budget > 0) {
+        inject_log_budget--;
+        xlog_proc("mem-spoof: patching DS3 spoof in", name, pids[i]);
+      }
+      r = mem_spoof_process(pids[i], name);
+      if ((uint32_t)r == 0x80010003u) {
+        xlog("mem-spoof: Syscall 8 / PS3MAPI disabled, disabling");
+        ps3mapi_disabled = 1;
+        g_active_game_pid = 0;
+        return;
+      }
+      if (r == 0) {
+        mark_injected(pids[i]);
+        pending_forget(pids[i]);
+        show_msg((char *)"XPAD: DS3 Spoof Active");
+      } else if (r == -2) {
+        mark_spoof_failed(pids[i]);
+        pending_forget(pids[i]);
+        show_msg((char *)"XPAD: DS3 Spoof Failed");
+      }
     }
     if (auto_inject_prx_enabled) {
       if (inject_log_budget > 0) {
@@ -2581,21 +2846,31 @@ static void try_auto_inject(void) {
   g_active_game_pid = found_game_pid;
 
   if (g_manual_spoof_req) {
+    uint64_t now_u = time_now_usec();
     g_manual_spoof_req = 0;
     __asm__ __volatile__("sync" ::: "memory");
-    if (found_game_pid != 0) {
+    if (g_last_manual_spoof_usec != 0 && (now_u - g_last_manual_spoof_usec) < 5000000ULL) {
+      xlog("mem-spoof: ignoring repeated Capture trigger (5s cooldown)");
+    } else if (found_game_pid != 0) {
+      g_last_manual_spoof_usec = now_u;
+      ps3mapi_get_proc_name(found_game_pid, name);
+      name[sizeof(name) - 1] = 0;
       if (already_injected(found_game_pid)) {
-        show_msg((char *)"XPAD: DS3 Spoof Already Active");
+        r = mem_unspoof_process(found_game_pid, name);
+        if (r == 0) {
+          forget_injected(found_game_pid);
+          show_msg((char *)"XPAD: DS3 Spoof Disabled");
+        } else {
+          show_msg((char *)"XPAD: DS3 Spoof Already Active");
+        }
       } else {
         clear_spoof_failed(found_game_pid);
-        ps3mapi_get_proc_name(found_game_pid, name);
-        name[sizeof(name) - 1] = 0;
         xlog_proc("mem-spoof: manual Capture trigger in", name, found_game_pid);
         r = mem_spoof_process(found_game_pid, name);
         if (r == 0) {
           mark_injected(found_game_pid);
           pending_forget(found_game_pid);
-          show_msg((char *)"XPAD: DS3 Spoof Injected!");
+          show_msg((char *)"XPAD: DS3 Spoof Active!");
         } else {
           if (r == -2) {
             mark_spoof_failed(found_game_pid);
@@ -2610,6 +2885,16 @@ static void try_auto_inject(void) {
 // Auto-injection is enabled only when the user has created the opt-in file
 // (see the LOADER-WEDGE FIX note above). Existence is the whole switch; the
 // content is ignored.
+static int32_t auto_spoof_opted_in(void) {
+  int32_t fd;
+
+  if (cellFsOpen(XPAD_AUTO_SPOOF_OPT_IN_PATH, CELL_FS_O_RDONLY, &fd, NULL, 0) != CELL_FS_SUCCEEDED) {
+    return 0;
+  }
+  cellFsClose(fd);
+  return 1;
+}
+
 static int32_t auto_inject_opted_in(void) {
   int32_t fd;
 
@@ -2669,6 +2954,9 @@ static int32_t write_xpad(XPAD_UNIT_t *unit, uint8_t *data, int32_t len) {
 
   if (unit->is_bt) {
     return btd_send_hid_output(unit, data, len);
+  }
+  if (unit->o_pipe < 0 || unit->closing) {
+    return(CELL_USBD_ERROR_NOT_INITIALIZED);
   }
 
   if (len > XPAD_OUT_LEN) {
@@ -2929,7 +3217,19 @@ static int32_t xpad_attach(int32_t dev_id) {
   if (xin_if == NULL || ep_in == NULL) {
     // no XInput interface advertised; fall back to the first interface
     // (the pre-scan behavior, minus the hard 0x81 requirement)
-    xlog("attach: no XInput class interface found, falling back to first interface");
+    if (first_if != NULL) {
+      char dbg[128], *m = dbg;
+      m = append_str(m, "attach: no XInput class interface found, falling back to first interface (cls 0x");
+      m = append_hex16(m, first_if->bInterfaceClass);
+      m = append_str(m, " sub 0x");
+      m = append_hex16(m, USB_IF_SUBCLASS(first_if));
+      m = append_str(m, " proto 0x");
+      m = append_hex16(m, first_if->bInterfaceProtocol);
+      m = append_str(m, ")");
+      xlog(dbg);
+    } else {
+      xlog("attach: no XInput class interface found, falling back to first interface");
+    }
     xin_if = first_if;
     ep_in = first_in;
     ep_out = first_out;
@@ -3833,8 +4133,9 @@ static void swpro_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf, i
       return;
     }
 
-    /* Toggle XMB overlay in XMB, or trigger DS3 spoof injection in-game */
-    swpro_handle_capture_btn(unit, (btn_shared & SWPRO_BTN_CAPTURE) ? 1 : 0);
+    /* Toggle XMB overlay in XMB, or hold Capture ~1s in-game to toggle DS3 spoof */
+    swpro_handle_capture_btn_raw(unit, (btn_shared & SWPRO_BTN_CAPTURE) ? 1 : 0,
+                                 readBuf[0], btn_right, btn_shared, btn_left);
 
     uint16_t lx_12 = (uint16_t)readBuf[6] | ((uint16_t)(readBuf[7] & 0x0F) << 8);
     uint16_t ly_12 = (uint16_t)(readBuf[7] >> 4) | ((uint16_t)readBuf[8] << 4);
@@ -4038,7 +4339,8 @@ static void swpro_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf, i
       return;
     }
 
-    swpro_handle_capture_btn(unit, (b & (1 << 13)) ? 1 : 0);
+    swpro_handle_capture_btn_raw(unit, (b & (1 << 13)) ? 1 : 0,
+                                 readBuf[0], readBuf[1], readBuf[2], readBuf[3]);
 
     if (xmb_ui_is_open()) {
       uint32_t nav = 0;
@@ -4185,7 +4487,13 @@ static int32_t swpro_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval) {
   uint8_t out[SWPRO_OUT_REPORT_LEN];
   xpad_ui_config_t *cfg = xmb_ui_get_config();
 
-  if (unit == NULL || unit->swpro_state != SWPRO_STATE_DONE) {
+  if (unit == NULL || unit->closing || unit->swpro_state != SWPRO_STATE_DONE) {
+    return(CELL_OK);
+  }
+  if (!unit->is_bt && unit->o_pipe < 0) {
+    return(CELL_OK);
+  }
+  if (unit->rumble_err_backoff_ticks > 0) {
     return(CELL_OK);
   }
   if (cfg != NULL && !cfg->rumble_enabled) {
@@ -4231,9 +4539,21 @@ static int32_t swpro_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval) {
   {
     int32_t r = write_xpad(unit, out, 10);
     if (r < 0) {
-      xlog_code("Switch rumble write_xpad failed", r);
+      // Back off on USB errors (especially 0x80110001 during game launch / ISO
+      // mount) and defer HDD logging outside xpad_mutex so we never stall the
+      // poll thread or spam cellUsbdInterruptTransfer.
+      unit->rumble_err_backoff_ticks = (r == CELL_USBD_ERROR_NOT_INITIALIZED) ? 300U : 100U;
+      if (!unit->rumble_err_logged) {
+        unit->rumble_err_logged = 1;
+        if (lock_safe(unit->rb_mutex) == CELL_OK) {
+          unit->pending_out_err_code = r;
+          unit->pending_out_err = 1;
+          (void)unlock_safe(unit->rb_mutex);
+        }
+      }
       return(-1);
     }
+    unit->rumble_err_logged = 0;
   }
   return(CELL_OK);
 }
@@ -4615,6 +4935,7 @@ static void ui_on_gyro_mode_changed(uint8_t new_mode) {
 
 static void ui_on_recalibrate_gyro(void) {
   int32_t i;
+  block(xpad_mutex);
   for (i = 0; i < MAX_UNIT_NUM; i++) {
     if (XPAD.units[i] != NULL) {
       XPAD.units[i]->swpro_recal_count = 0;
@@ -4623,6 +4944,7 @@ static void ui_on_recalibrate_gyro(void) {
       XPAD.units[i]->swpro_recal_pending = 1;
     }
   }
+  unblock(xpad_mutex);
 }
 
 static uint8_t s_rumble_test_ticks = 0;
@@ -4631,11 +4953,13 @@ static void ui_on_rumble_changed(uint8_t enabled) {
   int32_t i;
   uint8_t val = enabled ? 220 : 0;
   s_rumble_test_ticks = enabled ? 20 : 0; /* 200ms test pulse when enabled */
+  block(xpad_mutex);
   for (i = 0; i < MAX_UNIT_NUM; i++) {
     if (XPAD.units[i] != NULL && XPAD.units[i]->set_rumble != NULL) {
       XPAD.units[i]->set_rumble(XPAD.units[i], val, val);
     }
   }
+  unblock(xpad_mutex);
 }
 
 static void ui_on_notify(const char *msg) {
@@ -4743,10 +5067,16 @@ static void xpadd_thread(uint64_t arg) {
   // priority: injection is a background convenience, input is not. If the
   // thread cannot be created, run without auto-injection rather than risk it.
   auto_inject_prx_enabled = (uint8_t)auto_inject_opted_in();
+  auto_spoof_enabled = (uint8_t)auto_spoof_opted_in();
   if (!auto_inject_prx_enabled) {
-    xlog("auto-inject: PRX load disabled (no xpad_auto_inject.txt); using SET_PROC_MEM DS3 spoofing");
+    xlog("auto-inject: PRX load disabled (no xpad_auto_inject.txt)");
   } else {
     xlog("auto-inject: PRX load enabled (opt-in file present)");
+  }
+  if (!auto_spoof_enabled) {
+    xlog("DS3 spoof: manual mode (press Capture in-game; create xpad_auto_spoof.txt for auto-spoof)");
+  } else {
+    xlog("DS3 spoof: auto-spoof enabled (opt-in file present)");
   }
   if (sys_ppu_thread_create(&inject_thread_id, inject_thread, 0ULL, 1000, 0x8000,
                             SYS_PPU_THREAD_CREATE_JOINABLE, INJECT_THREAD_NAME) != CELL_OK) {
@@ -4767,6 +5097,9 @@ static void xpadd_thread(uint64_t arg) {
     block(xpad_mutex);
     for (i = 0; i < MAX_UNIT_NUM; i++) {
       if ((unit = XPAD.units[i]) != NULL) {
+        if (unit->rumble_err_backoff_ticks > 0) {
+          unit->rumble_err_backoff_ticks--;
+        }
         unit_flush_deferred_io(unit);
         if (unit->xtype == XTYPE_SWITCH_PRO) {
             process_swpro_init(unit);
@@ -4798,6 +5131,18 @@ static void xpadd_thread(uint64_t arg) {
       }
     }
     unblock(xpad_mutex);
+    if (g_cap_dbg_pending) {
+      char cdbg[128], *cm = cdbg;
+      uint8_t rpt = g_cap_dbg_rpt, cb0 = g_cap_dbg_b0, cb1 = g_cap_dbg_b1, cb2 = g_cap_dbg_b2;
+      g_cap_dbg_pending = 0;
+      cm = append_str(cm, "Capture edge in-game: rpt 0x");
+      cm = append_hex8(cm, rpt);
+      cm = append_str(cm, " bytes ");
+      cm = append_hex8(cm, cb0);
+      cm = append_hex8(cm, cb1);
+      cm = append_hex8(cm, cb2);
+      xlog(cdbg);
+    }
     if (s_has_pending_ui_nav) {
       uint32_t nav = s_pending_ui_nav;
       XPAD_UNIT_t *nav_unit = s_pending_ui_unit;

@@ -1,3 +1,5 @@
+**English** | [Español](README.es.md) | [Português (Brasil)](README.pt-BR.md)
+
 # ps3xpad — Nintendo Switch Pro Controller support for PS3
 
 [![CI](https://github.com/nopeman321/ps3xpad-switch-pro-fix/actions/workflows/ci.yml/badge.svg)](https://github.com/nopeman321/ps3xpad-switch-pro-fix/actions/workflows/ci.yml)
@@ -47,7 +49,8 @@ All three are fixed here.
 | Simple HID report `0x3F` fallback | ✅ |
 | 12-bit little-endian analog sticks → 8-bit PS3 axes | ✅ |
 | PlayStation face-button layout | ✅ |
-| Rumble (`0x10`) and player LED (`0x30`) | ✅ |
+| Rumble (`0x10`) with `0x80110001` backoff & player LED (`0x30`) | ✅ |
+| Manual DS3 spoofing toggle via Capture hold (`0x0041`/`0x0048` `libio.sprx` lookup) | ✅ |
 | Bluetooth keepalive and auto-reconnect with persistent MAC storage | ✅ |
 | Clean detach, no leaked pipes on unload | ✅ |
 
@@ -83,15 +86,17 @@ wait 5
 4. `xpad.sprx` will upload firmware to the dongle in ~1.3s, auto-discover the controller, and connect wirelessly.
 5. The learned controller MAC address is persistently saved to `/dev_hdd0/plugins/xpad_bt_mac.bin` for instant reconnect on future boots.
 
-> **Do not** load `xpad_game.sprx` from `boot_plugins.txt`. It is a game-process
+> **Do not** load `xpad_game.sprx` from `boot_plugins.txt` or `autoexec.bat`. It is a game-process
 > plugin for rumble forwarding and must be injected per-game (webMAN → *Game Plugins*),
-> not loaded globally in VSH. Having it in `boot_plugins.txt` is what caused the
-> crashes when mounting ISO images.
+> not loaded globally in VSH. Having it in `boot_plugins.txt` causes crashes when mounting ISO images.
 
-### XMB Overlay (v1.4) & PS3MAPI Spoofing (v1.5)
+### XMB Overlay (v1.4) & Manual PS3MAPI Spoofing (v1.5 / v2.1)
 
-- **XMB Overlay (v1.4):** Renders an in-XMB status overlay (connected controller state, battery/LEDs, and active mode) using VSH drawing primitives without interfering with game rendering.
-- **PS3MAPI `SET_PROC_MEM` Spoofing (v1.5):** Uses PS3MAPI `SET_PROC_MEM` to patch/spoof pad structures in target game memory when needed, allowing games that bypass standard `cellPad` VSH hooks to recognize the controller cleanly.
+- **XMB Overlay (v1.4):** Renders an in-XMB status overlay (connected controller state, battery/LEDs, and active mode) using VSH drawing primitives without interfering with game rendering. Press **Capture** in the XMB to toggle it.
+- **PS3MAPI `SET_PROC_MEM` DS3 Spoofing (manual by default):** To avoid freezing CFW Cobra/NTFS ISO launches and homebrews, automatic PS3MAPI scanning is **disabled by default** (zero syscall 8 calls during boot/mount). Once a game has loaded, **hold Capture for ~1 second** in-game to **toggle** DS3 spoofing ON/OFF (5 s cooldown). Original OPDs are saved and restored when disabled.
+- **Exact `libio.sprx` lookup (`v2.1`):** Uses PS3MAPI `0x0041` + `0x0048` (matching webMAN MOD's `filename[512]` / `segs[10]` layout) to locate the game's `libio.sprx` `.text` and `.data/.opd` segments directly — works even when `libio.sprx` is mapped outside `EBOOT.BIN` `PT_LOAD` (e.g., `0x013E0000` in Blur) with no blind scanning on PS3HEN.
+- To restore automatic DS3 spoofing on game launch, create an empty file at `/dev_hdd0/plugins/xpad_auto_spoof.txt`.
+- **8BitDo 2.4 GHz Dongles (`2DC8:310B` / `2DC8:3109`):** These dongles present as **XInput** (32-byte `00 14` reports), not native Nintendo Switch Pro HID (`057E:2009`). Buttons and sticks work through the wired XInput driver; rumble on PS3 LDD pads requires `xpad_game.sprx` to forward `cellPadSetActDirect()`. Note that `xpad_devices.txt` cannot redirect `2DC8:310B` to the Switch Pro driver (which requires a native 49-byte `057E:2009` HID endpoint).
 
 ### Button layout
 
@@ -188,14 +193,6 @@ simple-HID mode.
 > shifts. Never cast the USB buffer to a packed struct on the PPU — it is
 > big-endian, and a direct struct read silently returns byte-swapped values.
 
-### Known limitation: `0x3F` stick scaling
-
-The `0x3F` branch reads one byte per axis (`readBuf[5]`, `[7]`, `[9]`, `[11]`) instead
-of assembling the full 16-bit little-endian value, so simple-HID sticks have coarse
-resolution and a compressed range. Pads that complete the `0x30` init (the normal
-path) are unaffected. Fixing this needs hardware verification of the `0x3F` axis
-layout, so it is left as-is rather than guessed at.
-
 ---
 
 ## Building
@@ -208,7 +205,7 @@ protocol tests *do* run in CI (see `.github/workflows/ci.yml`).
 CELL_SDK=C:/usr/local/cell sh tools/build_windows.sh
 ```
 
-Run the protocol tests (plain C11, no PS3 hardware needed):
+Run the protocol tests (plain C99/C11, no PS3 hardware needed):
 
 ```sh
 make -C tests test
@@ -231,7 +228,9 @@ You want `Category [SELF]`, `Encrypted [YES]` on all segments, and
 
 | Path | Purpose |
 |---|---|
-| `src/main.c` | VSH driver: LDD registration, USB pumps, report decoding |
+| `src/main.c` | VSH driver: LDD registration, USB pumps, report decoding, DS3 spoof |
+| `src/bt_dongle.c` | Bluetooth 5.3 dongle HCI/ACL/L2CAP & RTL8761BU firmware loader |
+| `src/xmb_ui.c` | In-XMB overlay UI |
 | `src/libc.c` | Minimal libc shims (`memcpy`, `strlen`, …) for the PRX environment |
 | `src/ControlStruct.h`, `src/xpad_rumble.h` | Controller tables and rumble encoding |
 | `game/xpad_game.c` | Game-process plugin: forwards rumble via an lv2 event queue |
@@ -242,7 +241,7 @@ You want `Category [SELF]`, `Encrypted [YES]` on all segments, and
 ## Debugging
 
 The driver writes a timestamped log to `/dev_hdd0/plugins/xpad.log`
-(rotated to `xpad_1.log` on each boot). Useful markers:
+(rotated to `xpad.log.1` and `xpad.log.2` on each boot). Useful markers:
 
 ```
 Switch USB 0x80 cmd sent, result (code 0x00010000)
@@ -252,10 +251,18 @@ Switch init: SET_MODE (0x30) sent
 Switch init: ENABLE_IMU sent
 Switch init: ENABLE_VIB sent
 Switch init: DONE, player LED set to (code 0x00000001)
+mem-spoof: found module /dev_flash/sys/external/libio.sprx
+XPAD: DS3 Spoof Active!
 ```
 
 A healthy init reaches `DONE` within ~1.5 s of attach. If it stops at
 `SET_MODE`, the OUT pipe is still busy from an earlier write.
+
+---
+
+## Support the project
+
+If this project is useful to you, you can support its development here: https://paypal.me/nopeman321
 
 ---
 
