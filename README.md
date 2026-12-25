@@ -1,3 +1,5 @@
+**English** | [Español](README.es.md) | [Português (Brasil)](README.pt-BR.md)
+
 # ps3xpad — Nintendo Switch Pro Controller support for PS3
 
 [![CI](https://github.com/nopeman321/ps3xpad-switch-pro-fix/actions/workflows/ci.yml/badge.svg)](https://github.com/nopeman321/ps3xpad-switch-pro-fix/actions/workflows/ci.yml)
