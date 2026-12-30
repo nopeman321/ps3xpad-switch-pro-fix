@@ -32,3 +32,10 @@ CON
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Local release artifacts (not versioned)
+*.zip
+*.exe
+release_pkg/
+xpad_bt_mac.bin
+release_notes_v*.md
