@@ -9,8 +9,9 @@
 # directory, after `make` has produced the .prx files.
 #
 # Usage:
-#   tools/build_windows.sh          # build + sign both plugins
-#   tools/build_windows.sh clean    # remove all build products
+#   tools/build_windows.sh              # dev build + sign (includes build timestamp)
+#   RELEASE=1 tools/build_windows.sh    # release build + sign (omits build timestamp)
+#   tools/build_windows.sh clean        # remove all build products
 
 set -e
 
@@ -76,7 +77,7 @@ for d in src game; do
     echo "=== building $d ==="
     rm -f "$ROOT/$d"/*.prx "$ROOT/$d"/*.sprx
     set +e
-    ( cd "$ROOT/$d" && "$MAKE_BIN" all ) 2>&1 | grep -vE "Could not load|keyset for SELF|Data not encrypted"
+    ( cd "$ROOT/$d" && "$MAKE_BIN" RELEASE="${RELEASE:-0}" all ) 2>&1 | grep -vE "Could not load|keyset for SELF|Data not encrypted"
     make_rc=${PIPESTATUS[0]}
     set -e
     if [ "$make_rc" -ne 0 ]; then

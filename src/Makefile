@@ -17,6 +17,9 @@ PPU_PRX_EXPORTPICKUP = ppu-lv2-prx-exportpickup
 PPU_PRX_STRIP = ppu-lv2-prx-strip
 
 PPU_PRX_FLAGS = -mprx -mno-sn-ld -Os -ffunction-sections -fdata-sections -fno-builtin-printf -nodefaultlibs -std=gnu99 -Wno-shadow -Wno-unused-parameter
+ifeq ($(RELEASE),1)
+PPU_PRX_FLAGS += -DXPAD_RELEASE_BUILD
+endif
 PPU_CFLAGS = $(PPU_PRX_FLAGS)
 PPU_CXXFLAGS += $(PPU_PRX_FLAGS)
 PPU_LDFLAGS += $(PPU_PRX_FLAGS)
