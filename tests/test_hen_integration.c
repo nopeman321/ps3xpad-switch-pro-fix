@@ -25,6 +25,7 @@
 #include <string.h>
 #include <assert.h>
 #include <time.h>
+#include "../src/xpad_policy.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -825,6 +826,34 @@ static void test_libc_corrected_functions(void) {
     TEST_CHECK(t == NULL, "strtok_r handles trailing delimiters and returns NULL at end");
 }
 
+static void test_fast_boot_and_unload_phase_diag(void) {
+    printf("\n=== 11. Fast Boot (3s) & Early Unload Phase Diagnostics (#7) ===\n");
+    TEST_CHECK(USB_BOOT_SETTLE_SEC == 3, "USB_BOOT_SETTLE_SEC reduced from 10s to 3s");
+    TEST_CHECK(USB_INIT_RETRIES == 10, "USB_INIT_RETRIES preserved at 10");
+    TEST_CHECK(USB_INIT_RETRY_DELAY_SEC == 3, "USB_INIT_RETRY_DELAY_SEC preserved at 3s");
+    TEST_CHECK(XPAD_POLL_STACK_SIZE == 0x3000U, "XPAD_POLL_STACK_SIZE is 12 KB (0x3000)");
+    TEST_CHECK(XPAD_STOP_STACK_SIZE == 0x2000U, "XPAD_STOP_STACK_SIZE is 8 KB (0x2000)");
+    TEST_CHECK(XPAD_INJECT_STACK_SIZE == 0x3000U, "XPAD_INJECT_STACK_SIZE is 12 KB (0x3000)");
+    TEST_CHECK(xpad_start_exit_code(0) == 0, "xpadd_start returns SYS_PRX_RESIDENT (0) on success");
+    TEST_CHECK(xpad_start_exit_code(-1) == 1, "xpadd_start returns SYS_PRX_NO_RESIDENT (1) on thread create failure");
+    TEST_CHECK(xpad_start_exit_code((int32_t)0x80010004) == 1, "xpadd_start returns SYS_PRX_NO_RESIDENT (1) on Cell error");
+    TEST_CHECK(strcmp(xpad_phase_unload_msg(XPAD_PHASE_BOOT_SETTLE),
+                      "unload requested during phase: boot settle") == 0,
+               "unload phase message reports boot settle");
+    TEST_CHECK(strcmp(xpad_phase_unload_msg(XPAD_PHASE_USB_INIT),
+                      "unload requested during phase: usb init") == 0,
+               "unload phase message reports usb init");
+    TEST_CHECK(strcmp(xpad_phase_unload_msg(XPAD_PHASE_POLL_LOOP),
+                      "unload requested during phase: active poll loop") == 0,
+               "unload phase message reports active poll loop");
+    TEST_CHECK(strcmp(xpad_phase_unload_msg(XPAD_PHASE_STARTING),
+                      "unload requested during phase: startup/stopped") == 0,
+               "unload phase message reports startup/stopped for STARTING");
+    TEST_CHECK(strcmp(xpad_phase_unload_msg(XPAD_PHASE_STOPPED),
+                      "unload requested during phase: startup/stopped") == 0,
+               "unload phase message reports startup/stopped for STOPPED");
+}
+
 /* ------------------------------------------------------------------------- */
 /* Main Runner                                                               */
 /* ------------------------------------------------------------------------- */
@@ -843,6 +872,7 @@ int main(void) {
     test_append_int_boundary();
     test_rtl_firmware_meta_boundary();
     test_libc_corrected_functions();
+    test_fast_boot_and_unload_phase_diag();
 
     printf("\n====================================================================\n");
     printf(" SUMMARY: %d/%d tests passed (%d failed)\n",

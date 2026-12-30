@@ -23,9 +23,6 @@
 #define THREAD_NAME "xpaddt"
 #define STOP_THREAD_NAME "xpadds"
 #define INJECT_THREAD_NAME "xpaddi"
-#define XPAD_POLL_STACK_SIZE   0x3000U /* 12 KB */
-#define XPAD_STOP_STACK_SIZE   0x2000U /*  8 KB */
-#define XPAD_INJECT_STACK_SIZE 0x3000U /* 12 KB */
 #define MAX_XPAD_DEV_NUM ((int32_t)(sizeof(xpad_info) / sizeof(xpad_info[0])))
 #define MAX_XPADW_DEV_NUM ((int32_t)(sizeof(xpadw_info) / sizeof(xpadw_info[0])))
 #define MAX_SWITCH_DEV_NUM ((int32_t)(sizeof(switch_info) / sizeof(switch_info[0])))
@@ -1894,6 +1891,7 @@ static volatile uint32_t g_cap_hold_ticks = 0;
 static volatile uint8_t g_cap_hold_fired = 0;
 static volatile uint64_t g_last_manual_spoof_usec = 0;
 static volatile uint8_t stop_requested = 0;
+static volatile uint8_t g_plugin_phase = XPAD_PHASE_STARTING;
 static uint32_t s_pending_ui_nav = 0;
 static uint8_t s_has_pending_ui_nav = 0;
 static XPAD_UNIT_t *s_pending_ui_unit = NULL;
@@ -4930,8 +4928,7 @@ static void sleep_interruptible_sec(int32_t seconds) {
 // the retry is a safety net for slow/cold boots where a single fixed delay
 // is not enough (up to ~30 s of extra grace here). Retry passes only touch
 // entries that have not registered yet.
-#define USB_INIT_RETRIES 10
-#define USB_INIT_RETRY_DELAY_SEC 3
+// USB_INIT_RETRIES and USB_INIT_RETRY_DELAY_SEC are defined in xpad_policy.h.
 
 static int32_t init_usb(void) {
   int32_t r, attempt;
@@ -5123,12 +5120,15 @@ static void xpadd_thread(uint64_t arg) {
   // are visible. This delay alone is not a guarantee, though (a cold/slow
   // boot can need longer), so init_usb() additionally retries registration
   // while USBD reports not-initialized.
-  xlog("plugin thread started, waiting 10s for boot to settle");
-  sleep_interruptible_sec(10);
+  g_plugin_phase = XPAD_PHASE_BOOT_SETTLE;
+  xlog("plugin thread started, waiting 3s for boot to settle");
+  sleep_interruptible_sec(USB_BOOT_SETTLE_SEC);
   if (stop_requested) {
+    g_plugin_phase = XPAD_PHASE_STOPPED;
     sys_ppu_thread_exit(0);
   }
 
+  g_plugin_phase = XPAD_PHASE_USB_INIT;
   xlog("starting USB init");
   r = init_usb();
 
@@ -5147,6 +5147,7 @@ static void xpadd_thread(uint64_t arg) {
     }
     m = append_str(m, "), plugin inactive");
     show_msg(msg);
+    g_plugin_phase = XPAD_PHASE_STOPPED;
     sys_ppu_thread_exit(0);
   }
   show_msg((char *)"XPAD Loaded!");
@@ -5170,9 +5171,11 @@ static void xpadd_thread(uint64_t arg) {
     swpro_detach_all();
     btd_detach_all();
     shutdown_usb();
+    g_plugin_phase = XPAD_PHASE_STOPPED;
     sys_ppu_thread_exit(0);
   }
   running = 1;
+  g_plugin_phase = XPAD_PHASE_POLL_LOOP;
   {
     xmb_ui_callbacks_t ui_cb;
     ui_cb.on_conn_mode_changed = ui_on_conn_mode_changed;
@@ -5350,21 +5353,34 @@ static void xpadd_thread(uint64_t arg) {
   btd_detach_all();
   shutdown_usb();
   g_active_game_pid = 0;
+  g_plugin_phase = XPAD_PHASE_STOPPED;
   sys_ppu_thread_exit(0);
 }
 
 int xpadd_start(uint64_t arg) {
-  sys_ppu_thread_create(&thread_id, xpadd_thread, 0ULL, -0x1d8, XPAD_POLL_STACK_SIZE, SYS_PPU_THREAD_CREATE_JOINABLE, THREAD_NAME);
-  _sys_ppu_thread_exit(0);
+  int32_t r;
+  (void)arg;
+  r = sys_ppu_thread_create(&thread_id, xpadd_thread, 0ULL, -0x1d8,
+                            XPAD_POLL_STACK_SIZE, SYS_PPU_THREAD_CREATE_JOINABLE,
+                            THREAD_NAME);
+  if (r != CELL_OK) {
+    thread_id = (sys_ppu_thread_t)-1;
+    _sys_ppu_thread_exit(SYS_PRX_NO_RESIDENT);
+    return(SYS_PRX_NO_RESIDENT);
+  }
+  _sys_ppu_thread_exit(SYS_PRX_RESIDENT);
   return(SYS_PRX_RESIDENT);
 }
 
 static void xpadd_stop_thread(uint64_t arg) {
   uint64_t exit_code = 0;
+  uint8_t phase = g_plugin_phase;
 #if XPAD_AUTO_INJECT
   int32_t i;
 #endif
 
+  (void)arg;
+  xlog(xpad_phase_unload_msg(phase));
   stop_requested = 1;
   running = 0;
   sys_timer_usleep(500000);
@@ -5406,7 +5422,11 @@ int xpadd_stop(void) {
   sys_ppu_thread_t t;
   uint64_t exit_code = 0;
 
-  sys_ppu_thread_create(&t, xpadd_stop_thread, 0ULL, 0, XPAD_STOP_STACK_SIZE, SYS_PPU_THREAD_CREATE_JOINABLE, STOP_THREAD_NAME);
+  if (sys_ppu_thread_create(&t, xpadd_stop_thread, 0ULL, 0, XPAD_STOP_STACK_SIZE,
+                            SYS_PPU_THREAD_CREATE_JOINABLE, STOP_THREAD_NAME) != CELL_OK) {
+    _sys_ppu_thread_exit(SYS_PRX_STOP_ERROR);
+    return(SYS_PRX_STOP_ERROR);
+  }
   sys_ppu_thread_join(t, &exit_code);
   if (exit_code != 0) {
     _sys_ppu_thread_exit(SYS_PRX_STOP_ERROR);
