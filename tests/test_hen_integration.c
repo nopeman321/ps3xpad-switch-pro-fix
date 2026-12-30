@@ -959,6 +959,56 @@ static void test_oneshot_inject_and_bt_keepalive_policy(void) {
                "rejects NULL timer pointer safely");
 }
 
+static void test_auto_poll_gate_launch_silence(void) {
+    uint32_t launch_settle = 0U;
+    uint8_t was_in_game = 0U;
+    uint8_t clear_stale = 0U;
+    uint32_t p;
+
+    printf("\n=== 14. AUTO Mode Syscall 8 Launch-Silence Gate ===\n");
+
+    TEST_CHECK(XPAD_AUTO_LAUNCH_SETTLE_POLLS == 6U,
+               "XPAD_AUTO_LAUNCH_SETTLE_POLLS is 6 (~12s silence)");
+    TEST_CHECK(XPAD_AUTO_PID_CONFIRM_POLLS == 2,
+               "XPAD_AUTO_PID_CONFIRM_POLLS is 2");
+
+    /* Staying in XMB emits zero Syscall 8 */
+    TEST_CHECK(xpad_auto_poll_gate(0, 1, &launch_settle, &was_in_game, &clear_stale) == 0 &&
+               launch_settle == 0U && was_in_game == 0U && clear_stale == 0U,
+               "XMB idle blocks AUTO poll with no stale clear");
+
+    /* Transition XMB -> Game: silent for first 5 polls */
+    for (p = 1U; p < XPAD_AUTO_LAUNCH_SETTLE_POLLS; p++) {
+        TEST_CHECK(xpad_auto_poll_gate(0, 0, &launch_settle, &was_in_game, &clear_stale) == 0 &&
+                   launch_settle == p && was_in_game == 1U && clear_stale == 0U,
+                   "game launch settle blocks AUTO Syscall 8 before threshold");
+    }
+
+    /* Poll 6 opens the gate and caps launch_settle */
+    TEST_CHECK(xpad_auto_poll_gate(0, 0, &launch_settle, &was_in_game, &clear_stale) == 1 &&
+               launch_settle == XPAD_AUTO_LAUNCH_SETTLE_POLLS && was_in_game == 1U && clear_stale == 0U,
+               "poll 6 allows AUTO poll after ~12s silence");
+    TEST_CHECK(xpad_auto_poll_gate(0, 0, &launch_settle, &was_in_game, &clear_stale) == 1 &&
+               launch_settle == XPAD_AUTO_LAUNCH_SETTLE_POLLS && clear_stale == 0U,
+               "subsequent in-game polls stay allowed with launch_settle capped");
+
+    /* Returning to XMB resets settle and emits clear_stale exactly once */
+    TEST_CHECK(xpad_auto_poll_gate(0, 1, &launch_settle, &was_in_game, &clear_stale) == 0 &&
+               launch_settle == 0U && was_in_game == 0U && clear_stale == 1U,
+               "Game -> XMB resets settle and requests stale clear once");
+    TEST_CHECK(xpad_auto_poll_gate(0, 1, &launch_settle, &was_in_game, &clear_stale) == 0 &&
+               launch_settle == 0U && was_in_game == 0U && clear_stale == 0U,
+               "next XMB poll does not repeat stale clear");
+
+    /* Manual trigger bypasses the gate immediately */
+    TEST_CHECK(xpad_auto_poll_gate(1, 0, &launch_settle, &was_in_game, &clear_stale) == 1 &&
+               clear_stale == 0U,
+               "manual_req bypasses launch silence in-game immediately");
+    TEST_CHECK(xpad_auto_poll_gate(1, 1, &launch_settle, &was_in_game, &clear_stale) == 1 &&
+               clear_stale == 0U,
+               "manual_req bypasses XMB block immediately");
+}
+
 /* ------------------------------------------------------------------------- */
 /* Main Runner                                                               */
 /* ------------------------------------------------------------------------- */
@@ -980,6 +1030,7 @@ int main(void) {
     test_fast_boot_and_unload_phase_diag();
     test_xpad_game_opd_hardening();
     test_oneshot_inject_and_bt_keepalive_policy();
+    test_auto_poll_gate_launch_silence();
 
     printf("\n====================================================================\n");
     printf(" SUMMARY: %d/%d tests passed (%d failed)\n",

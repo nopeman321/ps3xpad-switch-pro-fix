@@ -296,4 +296,47 @@ static inline int32_t xpad_should_send_bt_keepalive(uint8_t is_bt,
   return tx_idle ? 1 : 0;
 }
 
+/* AUTO mode Syscall 8 launch-silence gate: zero ps3mapi_* calls in XMB and
+ * during the first ~12s after XMB -> Game transition so Cobra/HEN finish spawning. */
+#define XPAD_AUTO_LAUNCH_SETTLE_POLLS 6U /* ~12s of zero Syscall 8 after XMB->Game transition */
+#define XPAD_AUTO_PID_CONFIRM_POLLS   2  /* ~2-4s PID stability check after launch settles */
+
+static inline int32_t xpad_auto_poll_gate(uint8_t manual_req,
+                                          uint8_t in_xmb,
+                                          uint32_t *io_launch_settle,
+                                          uint8_t *io_was_in_game,
+                                          uint8_t *out_clear_stale) {
+  if (out_clear_stale != 0) {
+    *out_clear_stale = 0U;
+  }
+  if (manual_req) {
+    return 1;
+  }
+  if (in_xmb) {
+    if (io_launch_settle != 0) {
+      *io_launch_settle = 0U;
+    }
+    if (io_was_in_game != 0 && *io_was_in_game) {
+      *io_was_in_game = 0U;
+      if (out_clear_stale != 0) {
+        *out_clear_stale = 1U;
+      }
+    }
+    return 0;
+  }
+  if (io_was_in_game != 0) {
+    *io_was_in_game = 1U;
+  }
+  if (io_launch_settle == 0) {
+    return 0;
+  }
+  if (*io_launch_settle < XPAD_AUTO_LAUNCH_SETTLE_POLLS) {
+    (*io_launch_settle)++;
+    if (*io_launch_settle < XPAD_AUTO_LAUNCH_SETTLE_POLLS) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 #endif /* _XPAD_POLICY_H_ */

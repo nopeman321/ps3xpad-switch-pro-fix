@@ -1936,17 +1936,19 @@ static uint8_t s_has_pending_ui_nav = 0;
 static XPAD_UNIT_t *s_pending_ui_unit = NULL;
 
 typedef uint32_t (*vshmain_get_running_mode_fn)(void);
-static vshmain_get_running_mode_fn s_vshmain_get_running_mode = NULL;
+static volatile vshmain_get_running_mode_fn s_vshmain_get_running_mode = NULL;
 
 static uint8_t is_in_xmb(void) {
   // vshmain_EB757101 (GetCurrentRunningMode): 0 = XMB, non-zero = in-game/app
-  if (s_vshmain_get_running_mode == NULL) {
-    s_vshmain_get_running_mode = (vshmain_get_running_mode_fn)getNIDfunc("vshmain", 0xEB757101U, 0);
+  vshmain_get_running_mode_fn fn = s_vshmain_get_running_mode;
+  if (fn == NULL) {
+    fn = (vshmain_get_running_mode_fn)getNIDfunc("vshmain", 0xEB757101U, 0);
+    s_vshmain_get_running_mode = fn;
   }
-  if (s_vshmain_get_running_mode == NULL) {
+  if (fn == NULL) {
     return 0; /* fail-closed */
   }
-  return (s_vshmain_get_running_mode() == 0U) ? 1 : 0;
+  return (fn() == 0U) ? 1 : 0;
 }
 
 static void swpro_handle_capture_btn_raw(XPAD_UNIT_t *unit, uint8_t star_now,
@@ -3192,6 +3194,20 @@ static void pending_forget(uint32_t pid) {
   }
 }
 
+static uint32_t s_auto_launch_settle = 0U;
+static uint8_t  s_auto_was_in_game = 0U;
+
+static void clear_all_spoof_pid_tables(void) {
+  g_active_game_pid = 0;
+  memset(injected_pids, 0, sizeof(injected_pids));
+  memset(pending_pids, 0, sizeof(pending_pids));
+  memset(pending_age, 0, sizeof(pending_age));
+  memset(spoof_failed_pids, 0, sizeof(spoof_failed_pids));
+  memset(spoof_manual_off_pids, 0, sizeof(spoof_manual_off_pids));
+  memset(s_spoof_caves, 0, sizeof(s_spoof_caves));
+  memset(s_spoof_recs, 0, sizeof(s_spoof_recs));
+}
+
 static void try_auto_inject(void) {
   uint32_t pids[PS3MAPI_MAX_PROC];
   char name[256]; // generous: PS3MAPI writes the process self-path here
@@ -3213,6 +3229,17 @@ static void try_auto_inject(void) {
      explicitly triggers Capture hold or Start+Select+R3 in-game. */
   if (!do_auto_spoof && !auto_inject_prx_enabled && !manual_req) {
     return;
+  }
+  {
+    uint8_t clear_stale = 0;
+    uint8_t in_xmb = manual_req ? 0U : is_in_xmb();
+    if (!xpad_auto_poll_gate(manual_req, in_xmb, &s_auto_launch_settle,
+                             &s_auto_was_in_game, &clear_stale)) {
+      if (clear_stale) {
+        clear_all_spoof_pid_tables();
+      }
+      return;
+    }
   }
   if (manual_req) {
     g_manual_spoof_req = 0;
@@ -3279,7 +3306,7 @@ static void try_auto_inject(void) {
       continue;
     }
     age = pending_age_bump(pids[i]);
-    if (age < XPAD_INJECT_SETTLE_POLLS) {
+    if (age < XPAD_AUTO_PID_CONFIRM_POLLS) {
       continue;
     }
     if (do_auto_spoof && !is_spoof_manual_off(pids[i])) {
@@ -3425,6 +3452,8 @@ static void inject_thread(uint64_t arg) {
   xpad_ui_config_t *uicfg;
   uint8_t do_auto;
   (void)arg;
+  s_auto_launch_settle = 0U;
+  s_auto_was_in_game = 0U;
   while (running && !ps3mapi_disabled) {
     if (g_manual_spoof_req) {
       try_auto_inject();
