@@ -52,8 +52,9 @@ if [ "${1:-}" = "clean" ]; then
     exit 0
 fi
 
-# --- build (compile + link + strip) ----------------------------------------
-# scetool will fail inside make; that failure is expected and handled below.
+# --- build (compile + link + strip + sign) ---------------------------------
+# SCETOOL_DATA and PS3 are exported above so make runs ppu-lv2-prx-strip and
+# signs cleanly; the explicit signing step below applies the chosen policy.
 sign_and_report() {
     dir=$1; base=$2
     echo
@@ -88,14 +89,18 @@ echo
 echo "=== signing ==="
 sign_and_report "$ROOT/src"  xpad
 
-echo
-echo "--- fake-signing xpad_game.sprx (make_fself) ---"
-make_fself "$ROOT/game/xpad_game.prx" "$ROOT/game/xpad_game.sprx"
-if [ -f "$ROOT/game/xpad_game.sprx" ]; then
-    echo "    OK: xpad_game.sprx ($(wc -c < "$ROOT/game/xpad_game.sprx") bytes)"
+if [ "${SIGN_GAME_SCETOOL:-0}" = "1" ]; then
+    sign_and_report "$ROOT/game" xpad_game
 else
-    echo "    FAILED to produce xpad_game.sprx" >&2
-    exit 1
+    echo
+    echo "--- fake-signing xpad_game.sprx (make_fself; set SIGN_GAME_SCETOOL=1 for scetool) ---"
+    make_fself "$ROOT/game/xpad_game.prx" "$ROOT/game/xpad_game.sprx"
+    if [ -f "$ROOT/game/xpad_game.sprx" ]; then
+        echo "    OK: xpad_game.sprx ($(wc -c < "$ROOT/game/xpad_game.sprx") bytes)"
+    else
+        echo "    FAILED to produce xpad_game.sprx" >&2
+        exit 1
+    fi
 fi
 
 echo
