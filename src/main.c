@@ -157,7 +157,7 @@
 // existence of this file enables auto-injection (see LOADER-WEDGE FIX above)
 #define XPAD_INJECT_OPT_IN_PATH "/dev_hdd0/plugins/xpad_auto_inject.txt"
 // existence of this file enables automatic PS3MAPI DS3 spoofing on boot
-#define XPAD_AUTO_SPOOF_OPT_IN_PATH "/dev_hdd0/plugins/xpad_auto_spoof.txt"
+// Opt-in file for auto-injecting xpad_game.sprx (OFF by default).
 
 #if XPAD_AUTO_INJECT
 // Cobra/Mamba syscall-8 dispatch and PS3MAPI opcodes (see TODO.md section 8).
@@ -1912,7 +1912,6 @@ static int32_t ps3mapi_get_proc_module_segments(uint32_t pid, int32_t mod_id, sy
 // libio.sprx via PS3MAPI GET_PROC_MEM / SET_PROC_MEM.
 // ---------------------------------------------------------------------------
 static uint8_t auto_inject_prx_enabled = 0;
-static uint8_t auto_spoof_enabled = 0;
 static volatile uint32_t g_active_game_pid = 0;
 static volatile uint8_t g_manual_spoof_req = 0;
 static volatile uint8_t g_auto_spoof_req = 0;
@@ -3242,26 +3241,6 @@ static void try_auto_inject(void) {
     if (!auto_req || manual_req) {
       continue;
     }
-    if (auto_spoof_enabled && !is_spoof_manual_off(pids[i])) {
-      if (inject_log_budget > 0) {
-        inject_log_budget--;
-        xlog_proc("mem-spoof: patching DS3 spoof in", name, pids[i]);
-      }
-      r = mem_spoof_process(pids[i], name);
-      if ((uint32_t)r == 0x80010003u) {
-        xlog("mem-spoof: Syscall 8 / PS3MAPI disabled, disabling");
-        ps3mapi_disabled = 1;
-        g_active_game_pid = 0;
-        return;
-      }
-      if (r == 0) {
-        mark_injected(pids[i]);
-        show_msg((char *)"XPAD: DS3 Spoof Active");
-      } else if (r == -2) {
-        mark_spoof_failed(pids[i]);
-        show_msg((char *)"XPAD: DS3 Spoof Failed");
-      }
-    }
     if (auto_inject_prx_enabled) {
       if (inject_log_budget > 0) {
         inject_log_budget--;
@@ -3346,19 +3325,8 @@ static void try_auto_inject(void) {
   }
 }
 
-// Auto-injection is enabled only when the user has created the opt-in file
-// (see the LOADER-WEDGE FIX note above). Existence is the whole switch; the
-// content is ignored.
-static int32_t auto_spoof_opted_in(void) {
-  int32_t fd;
-
-  if (cellFsOpen(XPAD_AUTO_SPOOF_OPT_IN_PATH, CELL_FS_O_RDONLY, &fd, NULL, 0) != CELL_FS_SUCCEEDED) {
-    return 0;
-  }
-  cellFsClose(fd);
-  return 1;
-}
-
+// Auto-injection of xpad_game.sprx is enabled only when the user creates the
+// opt-in file. Existence is the whole switch; content is ignored.
 static int32_t auto_inject_opted_in(void) {
   int32_t fd;
 
@@ -5533,10 +5501,6 @@ static void ui_on_rumble_changed(uint8_t enabled) {
   s_rumble_test_ticks = (enabled && any_pulse) ? 20 : 0; /* 200ms test pulse when enabled */
 }
 
-static void ui_on_auto_spoof_changed(uint8_t enabled) {
-  auto_spoof_enabled = enabled;
-}
-
 #if XPAD_AUTO_INJECT
 static uint8_t s_inject_create_failed = 0;
 
@@ -5668,7 +5632,6 @@ static void xpadd_thread(uint64_t arg) {
     ui_cb.on_gyro_mode_changed = ui_on_gyro_mode_changed;
     ui_cb.on_recalibrate_gyro = ui_on_recalibrate_gyro;
     ui_cb.on_rumble_changed = ui_on_rumble_changed;
-    ui_cb.on_auto_spoof_changed = ui_on_auto_spoof_changed;
     ui_cb.on_notify = ui_on_notify;
     ui_cb.is_dongle_present = btd_is_dongle_present;
     ui_cb.is_bt_connected = btd_is_connected;
@@ -5686,23 +5649,12 @@ static void xpadd_thread(uint64_t arg) {
   // priority: injection is a background convenience, input is not. If the
   // thread cannot be created, run without auto-injection rather than risk it.
   auto_inject_prx_enabled = (uint8_t)auto_inject_opted_in();
-  auto_spoof_enabled = (uint8_t)auto_spoof_opted_in();
-  {
-    xpad_ui_config_t *uicfg = xmb_ui_get_config();
-    if (uicfg != NULL) {
-      uicfg->auto_spoof = auto_spoof_enabled;
-    }
-  }
   if (!auto_inject_prx_enabled) {
     xlog("auto-inject: PRX load disabled (no xpad_auto_inject.txt)");
   } else {
     xlog("auto-inject: PRX load enabled (opt-in file present)");
   }
-  if (!auto_spoof_enabled) {
-    xlog("DS3 spoof: manual mode (press Capture in-game; create xpad_auto_spoof.txt for auto-spoof)");
-  } else {
-    xlog("DS3 spoof: auto-spoof enabled (opt-in file present)");
-  }
+  xlog("DS3 spoof: manual-only mode (hold Capture 1s or press Start+Select+R3 in-game)");
   xlog("mem-spoof: inject_thread deferred (one-shot only)");
 #endif
   uint8_t prev_any_unit = 1;
@@ -5823,9 +5775,7 @@ static void xpadd_thread(uint64_t arg) {
 #if XPAD_AUTO_INJECT
     reap_inject_thread_if_done();
     {
-      xpad_ui_config_t *uicfg = xmb_ui_get_config();
-      uint8_t do_auto = (uint8_t)(auto_spoof_enabled || (uicfg != NULL && uicfg->auto_spoof) ||
-                                  auto_inject_prx_enabled);
+      uint8_t do_auto = (uint8_t)(auto_inject_prx_enabled != 0);
       if (do_auto && !ps3mapi_disabled) {
         uint64_t now_us = time_now_usec();
         if (xpad_auto_oneshot_need_xmb_query(&s_auto_oneshot, 1, btn_pulse, now_us)) {

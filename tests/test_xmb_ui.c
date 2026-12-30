@@ -23,8 +23,6 @@ static int g_rescan_cb_calls = 0;
 static int g_gyro_cb_calls = 0;
 static uint8_t g_last_gyro_mode = 0xFF;
 static int g_recal_cb_calls = 0;
-static int g_auto_spoof_cb_calls = 0;
-static uint8_t g_last_auto_spoof = 0xFF;
 static int g_notify_calls = 0;
 static char g_last_notify[128];
 static int32_t g_mock_dongle_present = 1;
@@ -43,10 +41,6 @@ static void mock_on_gyro(uint8_t m) {
 }
 static void mock_on_recal(void) {
   g_recal_cb_calls++;
-}
-static void mock_on_auto_spoof(uint8_t enabled) {
-  g_auto_spoof_cb_calls++;
-  g_last_auto_spoof = enabled;
 }
 static void mock_on_notify(const char *msg) {
   g_notify_calls++;
@@ -76,7 +70,6 @@ static void setup_ui(void) {
   cb.on_dongle_rescan = mock_on_rescan;
   cb.on_gyro_mode_changed = mock_on_gyro;
   cb.on_recalibrate_gyro = mock_on_recal;
-  cb.on_auto_spoof_changed = mock_on_auto_spoof;
   cb.on_notify = mock_on_notify;
   cb.is_dongle_present = mock_is_dongle;
   cb.is_bt_connected = mock_is_bt;
@@ -87,8 +80,6 @@ static void setup_ui(void) {
   g_rescan_cb_calls = 0;
   g_gyro_cb_calls = 0;
   g_recal_cb_calls = 0;
-  g_auto_spoof_cb_calls = 0;
-  g_last_auto_spoof = 0xFF;
   g_notify_calls = 0;
   g_last_notify[0] = '\0';
   g_mock_dongle_present = 1;
@@ -189,21 +180,11 @@ static void test_menu_actions(void) {
   press_nav(UI_NAV_CONFIRM);
   ASSERT_TRUE(g_recal_cb_calls == 1, "on_recalibrate_gyro fired");
 
-  /* Item 7: Auto DS3 Spoof (opt-in, default MANUAL = 0) */
-  ASSERT_TRUE(cfg->auto_spoof == 0, "auto_spoof defaults to 0 (MANUAL)");
-  press_nav(UI_NAV_DOWN);
-  ASSERT_TRUE(xmb_ui_get_selected() == UI_ITEM_AUTO_SPOOF, "Selection moved to UI_ITEM_AUTO_SPOOF");
-  ASSERT_TRUE(UI_ITEM_AUTO_SPOOF == UI_ITEM_CLOSE - 1, "UI_ITEM_AUTO_SPOOF sits right before UI_ITEM_CLOSE");
+  /* Item 7: Close (AUTO DS3 Spoof removed; manual-only) */
+  ASSERT_TRUE(UI_ITEM_RECAL_GYRO == UI_ITEM_CLOSE - 1, "UI_ITEM_RECAL_GYRO sits right before UI_ITEM_CLOSE");
   ASSERT_TRUE(UI_ITEM_CLOSE == UI_ITEM_COUNT - 1, "UI_ITEM_CLOSE remains the last menu entry");
-  press_nav(UI_NAV_CONFIRM);
-  ASSERT_TRUE(cfg->auto_spoof == 1, "auto_spoof toggled to 1 (AUTO)");
-  ASSERT_TRUE(g_auto_spoof_cb_calls == 1 && g_last_auto_spoof == 1, "on_auto_spoof_changed(1) fired");
-  press_nav(UI_NAV_CONFIRM);
-  ASSERT_TRUE(cfg->auto_spoof == 0, "auto_spoof toggled back to 0 (MANUAL)");
-  ASSERT_TRUE(g_auto_spoof_cb_calls == 2 && g_last_auto_spoof == 0, "on_auto_spoof_changed(0) fired");
-
-  /* Item 8: Close */
   press_nav(UI_NAV_DOWN);
+  ASSERT_TRUE(xmb_ui_get_selected() == UI_ITEM_CLOSE, "Selection moved to UI_ITEM_CLOSE");
   press_nav(UI_NAV_CONFIRM);
   ASSERT_TRUE(xmb_ui_is_open() == 0, "Close item closes overlay");
 }

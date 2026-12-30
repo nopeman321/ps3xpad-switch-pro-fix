@@ -168,7 +168,6 @@ void xmb_ui_init(const xmb_ui_callbacks_t *cb) {
   s_ui.cfg.gyro_mode = XPAD_GYRO_OFF;
   s_ui.cfg.swap_triggers = 0;
   s_ui.cfg.rumble_enabled = 1;
-  s_ui.cfg.auto_spoof = 0;
   if (cb != NULL) {
     s_ui.cb = *cb;
   }
@@ -332,17 +331,6 @@ static void ui_activate_item(int32_t idx, int32_t dir) {
       break;
     }
 
-    case UI_ITEM_AUTO_SPOOF: {
-      s_ui.cfg.auto_spoof = s_ui.cfg.auto_spoof ? 0 : 1;
-      if (s_ui.cb.on_auto_spoof_changed != NULL) {
-        s_ui.cb.on_auto_spoof_changed(s_ui.cfg.auto_spoof);
-      }
-      ui_notify(s_ui.cfg.auto_spoof
-                  ? "XPAD: DS3 Spoof -> AUTO (Opt-In)"
-                  : "XPAD: DS3 Spoof -> MANUAL (Capture Btn)");
-      break;
-    }
-
     case UI_ITEM_CLOSE: {
       if (dir == 0) {
         xmb_ui_close();
@@ -463,11 +451,6 @@ static void get_item_text(int32_t idx, const char **label, const char **val, uin
     case UI_ITEM_RECAL_GYRO:
       *label = "RECALIBRATE GYRO";
       *val = "[ZERO BIAS]";
-      break;
-    case UI_ITEM_AUTO_SPOOF:
-      *label = "AUTO DS3 SPOOF";
-      *val = s_ui.cfg.auto_spoof ? "[AUTO]" : "[MANUAL]";
-      *val_col = s_ui.cfg.auto_spoof ? UI_COL_ACTIVE : UI_COL_MUTED;
       break;
     case UI_ITEM_CLOSE:
     default:
