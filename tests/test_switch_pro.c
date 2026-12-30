@@ -1700,6 +1700,55 @@ static void test_ldd_budget_and_device_overrides(void)
     CHECK(xpad_should_log_swpro_reject(0x2DC8U) == 0);
 }
 
+static void test_manual_spoof_triggers(void)
+{
+    uint8_t prev = 0U, in_game = 0U, fired = 0U;
+    uint32_t hold_ticks = 0U;
+    int t, trigger_count = 0;
+
+    printf("\n[Manual DS3 spoof triggers: Capture 1s hold & Start+Select+R3 combo]\n");
+
+    /* Capture hold in-game requires 60 reports (~1s) and fires once per hold */
+    for (t = 0; t < 59; t++) {
+        if (xpad_capture_hold_step(1U, 0U, &prev, &in_game, &hold_ticks, &fired)) {
+            trigger_count++;
+        }
+    }
+    CHECK_EQ(0, trigger_count);
+    if (xpad_capture_hold_step(1U, 0U, &prev, &in_game, &hold_ticks, &fired)) {
+        trigger_count++;
+    }
+    CHECK_EQ(1, trigger_count);
+    for (t = 0; t < 120; t++) {
+        if (xpad_capture_hold_step(1U, 0U, &prev, &in_game, &hold_ticks, &fired)) {
+            trigger_count++;
+        }
+    }
+    CHECK_EQ(1, trigger_count);
+    /* Release resets latch */
+    (void)xpad_capture_hold_step(0U, 0U, &prev, &in_game, &hold_ticks, &fired);
+    CHECK_EQ(0U, hold_ticks);
+    CHECK_EQ(0U, fired);
+
+    /* Capture in XMB never fires in-game spoof */
+    trigger_count = 0;
+    for (t = 0; t < 120; t++) {
+        if (xpad_capture_hold_step(1U, 1U, &prev, &in_game, &hold_ticks, &fired)) {
+            trigger_count++;
+        }
+    }
+    CHECK_EQ(0, trigger_count);
+
+    /* Combo edge trigger (Start+Select+R3 / Plus+Minus+R3) */
+    prev = 0U;
+    CHECK_EQ(0, xpad_combo_edge_step(1U, 1U, &prev)); /* ignored in XMB */
+    prev = 0U;
+    CHECK_EQ(1, xpad_combo_edge_step(1U, 0U, &prev)); /* rising edge in-game */
+    CHECK_EQ(0, xpad_combo_edge_step(1U, 0U, &prev)); /* held does not repeat */
+    CHECK_EQ(0, xpad_combo_edge_step(0U, 0U, &prev)); /* release clears latch */
+    CHECK_EQ(1, xpad_combo_edge_step(1U, 0U, &prev)); /* second press fires again */
+}
+
 /* ===================================================================== */
 /* main                                                                  */
 /* ===================================================================== */
@@ -1733,6 +1782,7 @@ int main(void)
     test_rtl_fc20_fragment_wrap();
     test_vsh_idle_silence_policy();
     test_ldd_budget_and_device_overrides();
+    test_manual_spoof_triggers();
 
     printf("\n=================================\n");
     printf("RESULT: %d passed, %d failed\n", tests_passed, tests_failed);

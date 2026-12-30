@@ -77,4 +77,119 @@ static inline int32_t xpad_should_log_swpro_reject(uint16_t idVendor) {
   return (idVendor == 0x057EU) ? 1 : 0;
 }
 
+/* Mem-spoof stub prologue recognition & cave reuse validation (Blur ON->OFF->ON) */
+static inline int32_t xpad_is_spoof_stub_prologue5(const uint32_t *w) {
+  if (w == 0) {
+    return 0;
+  }
+  return (w[0] == 0x7C0802A6u && /* mflr   r0         */
+          w[1] == 0xF821FF81u && /* stdu   r1, -0x80  */
+          w[2] == 0xF8010090u && /* std    r0, 0x90   */
+          w[3] == 0xFBE10078u && /* std    r31, 0x78  */
+          (w[4] == 0x7C7F1B78u || w[4] == 0x7C9F2378u)) ? 1 : 0;
+}
+
+static inline int32_t xpad_is_cave_reusable(const uint32_t *w) {
+  if (w == 0) {
+    return 0;
+  }
+  if (w[0] == 0u && w[1] == 0u && w[2] == 0u && w[3] == 0u && w[4] == 0u) {
+    return 1;
+  }
+  return xpad_is_spoof_stub_prologue5(w);
+}
+
+static inline int32_t xpad_insn_match(uint32_t a, uint32_t b) {
+  if (a == b) {
+    return 1;
+  }
+  /* Allow differing 16-bit TOC displacements on r2-relative D-form instructions */
+  if (((a ^ b) & 0xFFFF0000u) == 0 && (a & 0x001F0000u) == 0x00020000u) {
+    return 1;
+  }
+  return 0;
+}
+
+static inline int32_t xpad_insn_match_relaxed(uint32_t a, uint32_t b) {
+  uint32_t op;
+  if (xpad_insn_match(a, b)) {
+    return 1;
+  }
+  op = a >> 26;
+  /* Allow differing stack-slot offsets on r1-relative std/stdu/ld/ldu (DS-form) */
+  if ((op == 58u || op == 62u) &&
+      ((a ^ b) & 0xFFFF0003u) == 0 &&
+      (a & 0x001F0000u) == 0x00010000u) {
+    return 1;
+  }
+  /* Allow differing stack-slot offsets on r1-relative lwz/stw (D-form) */
+  if ((op == 32u || op == 36u) &&
+      ((a ^ b) & 0xFFFF0000u) == 0 &&
+      (a & 0x001F0000u) == 0x00010000u) {
+    return 1;
+  }
+  return 0;
+}
+
+static inline int32_t xpad_sig_is_trivial(const uint32_t *buf, uint32_t n) {
+  uint32_t k, non_zero = 0, unique_other = 0;
+  if (buf == 0 || n < 2u) {
+    return 1;
+  }
+  for (k = 0; k < n; k++) {
+    if (buf[k] != 0u && buf[k] != 0xFFFFFFFFu && buf[k] != 0x60000000u) {
+      non_zero++;
+    }
+    if (k > 0 && buf[k] != buf[0]) {
+      unique_other = 1;
+    }
+  }
+  return (non_zero < 3u || !unique_other) ? 1 : 0;
+}
+
+/* Manual DS3 spoof triggers: Capture ~1s hold (60 reports) & combo edge */
+#define XPAD_CAPTURE_HOLD_REPORTS 60U
+
+static inline int32_t xpad_capture_hold_step(uint8_t star_now, uint8_t is_xmb_now,
+                                             uint8_t *io_prev, uint8_t *io_in_game,
+                                             uint32_t *io_ticks, uint8_t *io_fired) {
+  int32_t trigger = 0;
+  if (star_now && !(*io_prev)) {
+    if (!is_xmb_now) {
+      *io_in_game = 1U;
+      *io_ticks = 1U;
+      *io_fired = 0U;
+    } else {
+      *io_in_game = 0U;
+      *io_ticks = 0U;
+      *io_fired = 0U;
+    }
+  } else if (star_now) {
+    if (*io_in_game && !(*io_fired)) {
+      if (++(*io_ticks) >= XPAD_CAPTURE_HOLD_REPORTS) {
+        *io_fired = 1U;
+        trigger = 1;
+      }
+    }
+  } else {
+    *io_in_game = 0U;
+    *io_ticks = 0U;
+    *io_fired = 0U;
+  }
+  *io_prev = star_now;
+  return trigger;
+}
+
+static inline int32_t xpad_combo_edge_step(uint8_t combo_now, uint8_t is_xmb_now,
+                                           uint8_t *io_prev) {
+  int32_t trigger = 0;
+  if (combo_now && !(*io_prev)) {
+    if (!is_xmb_now) {
+      trigger = 1;
+    }
+  }
+  *io_prev = combo_now;
+  return trigger;
+}
+
 #endif /* _XPAD_POLICY_H_ */

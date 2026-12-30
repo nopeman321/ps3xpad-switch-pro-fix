@@ -739,6 +739,7 @@ static void test_spoof_stub_detect_and_restore(void) {
 }
 
 #include <stddef.h>
+#include "../src/xpad_policy.h"
 
 static void test_v22_ram_and_ondemand_inject(void) {
     typedef struct {
@@ -819,6 +820,42 @@ static void test_v22_ram_and_ondemand_inject(void) {
     }
 }
 
+static void test_unified_spoof_cave_cache_and_relaxed_sig(void) {
+    uint32_t info_stub5[5]  = { 0x7C0802A6u, 0xF821FF81u, 0xF8010090u, 0xFBE10078u, 0x7C7F1B78u };
+    uint32_t extra_stub5[5] = { 0x7C0802A6u, 0xF821FF81u, 0xF8010090u, 0xFBE10078u, 0x7C9F2378u };
+    uint32_t zeros5[5]      = { 0u, 0u, 0u, 0u, 0u };
+    uint32_t foreign5[5]    = { 0x7C0802A6u, 0xF821FF91u, 0xF8010080u, 0x38600000u, 0x4E800020u };
+    uint32_t trivial_nop[6] = { 0x60000000u, 0x60000000u, 0x60000000u, 0x60000000u, 0x60000000u, 0x60000000u };
+    uint32_t valid_sig[6]   = { 0x7C0802A6u, 0xF821FF81u, 0x81220100u, 0xF8010090u, 0x7C7F1B78u, 0x48000010u };
+
+    printf("\n[Test 9] Unified mem-spoof: cave cache per PID, relaxed sig & trivial filter\n");
+
+    CHECK(xpad_is_spoof_stub_prologue5(info_stub5) == 1,
+          "recognizes getInfo2 5-word stub prologue for cave reuse");
+    CHECK(xpad_is_spoof_stub_prologue5(extra_stub5) == 1,
+          "recognizes getDataExtra 5-word stub prologue for cave reuse");
+    CHECK(xpad_is_spoof_stub_prologue5(foreign5) == 0,
+          "rejects foreign code in cached cave");
+    CHECK(xpad_is_cave_reusable(zeros5) == 1,
+          "cached cave with zeros is reusable");
+    CHECK(xpad_is_cave_reusable(info_stub5) == 1,
+          "cached cave with previous stub prologue is reusable (Blur ON->OFF->ON)");
+    CHECK(xpad_is_cave_reusable(foreign5) == 0,
+          "cached cave overwritten by foreign code is invalidated");
+
+    /* Relaxed instruction matching & trivial filter */
+    CHECK(xpad_insn_match_relaxed(0xF8010090u, 0xF80100A0u) == 1,
+          "relaxed match tolerates r1-relative std stack-slot offset");
+    CHECK(xpad_insn_match_relaxed(0x81210040u, 0x81210050u) == 1,
+          "relaxed match tolerates r1-relative lwz stack-slot offset");
+    CHECK(xpad_insn_match_relaxed(0x81230040u, 0x81230050u) == 0,
+          "relaxed match rejects non-r1/non-r2 base register displacement diff");
+    CHECK(xpad_sig_is_trivial(trivial_nop, 6u) == 1,
+          "trivial all-NOP signature is rejected for relaxed fallback");
+    CHECK(xpad_sig_is_trivial(valid_sig, 6u) == 0,
+          "real prologue signature is accepted for relaxed fallback");
+}
+
 int main(void) {
     printf("=== PS3xPAD DualShock 3 Spoofing & OPD Hook Test Suite ===\n");
     test_capability_bitmask();
@@ -830,6 +867,7 @@ int main(void) {
     test_vsh_opd_and_cross_page_scan();
     test_spoof_stub_detect_and_restore();
     test_v22_ram_and_ondemand_inject();
+    test_unified_spoof_cave_cache_and_relaxed_sig();
 
     printf("\nResults: %d/%d passed (%d failed)\n",
            g_tests_passed, g_tests_run, g_tests_failed);
