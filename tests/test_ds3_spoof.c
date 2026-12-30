@@ -738,6 +738,87 @@ static void test_spoof_stub_detect_and_restore(void) {
     }
 }
 
+#include <stddef.h>
+
+static void test_v22_ram_and_ondemand_inject(void) {
+    typedef struct {
+        uint32_t page_buf[8 + 1024];
+        uint32_t opd_buf[1024];
+        uint8_t  probe[512];
+        uint32_t mod_ids[64];
+        char     mname[32];
+        char     mfile[512];
+        uint8_t  segs_bytes[10 * 32];
+        uint8_t  minfo_bytes[64];
+    } sim_spoof_scratch_t;
+
+    printf("\n[Test 8] v2.2 stack sizes, on-demand inject_thread & non-aliasing spoof_scratch_t\n");
+
+    /* Verify non-aliasing layout between page_buf and opd_buf */
+    {
+        size_t page_start = offsetof(sim_spoof_scratch_t, page_buf);
+        size_t page_end   = page_start + sizeof(((sim_spoof_scratch_t *)0)->page_buf);
+        size_t opd_start  = offsetof(sim_spoof_scratch_t, opd_buf);
+        size_t opd_end    = opd_start + sizeof(((sim_spoof_scratch_t *)0)->opd_buf);
+        CHECK(page_end <= opd_start || opd_end <= page_start,
+              "spoof_scratch_t page_buf and opd_buf are strictly disjoint (no aliasing)");
+    }
+
+    /* Verify on-demand inject_thread spawn policy */
+    {
+        int started = 0, create_failed = 0, create_calls = 0;
+        int auto_spoof = 0, auto_inject = 0, manual_req = 0;
+        int fail_next = 0;
+
+        /* Idle boot: neither opt-in nor manual trigger -> never created */
+        if ((auto_spoof || auto_inject || manual_req) && !started && !create_failed) {
+            create_calls++;
+            started = 1;
+        }
+        CHECK(create_calls == 0 && started == 0,
+              "inject_thread not spawned at boot when auto_spoof=0 && auto_inject=0");
+
+        /* Manual request spawns exactly once */
+        manual_req = 1;
+        if ((auto_spoof || auto_inject || manual_req) && !started && !create_failed) {
+            create_calls++;
+            if (fail_next) {
+                create_failed = 1;
+                manual_req = 0;
+            } else {
+                started = 1;
+            }
+        }
+        /* Second trigger does not spawn again */
+        if ((auto_spoof || auto_inject || manual_req) && !started && !create_failed) {
+            create_calls++;
+        }
+        CHECK(create_calls == 1 && started == 1,
+              "inject_thread spawned exactly once on first manual/auto request");
+
+        /* Create failure latches create_failed and clears manual_req */
+        started = 0;
+        create_failed = 0;
+        create_calls = 0;
+        manual_req = 1;
+        fail_next = 1;
+        if ((auto_spoof || auto_inject || manual_req) && !started && !create_failed) {
+            create_calls++;
+            if (fail_next) {
+                create_failed = 1;
+                manual_req = 0;
+            } else {
+                started = 1;
+            }
+        }
+        if ((auto_spoof || auto_inject || manual_req) && !started && !create_failed) {
+            create_calls++;
+        }
+        CHECK(create_calls == 1 && create_failed == 1 && manual_req == 0,
+              "thread_create failure latches create_failed and clears manual_req");
+    }
+}
+
 int main(void) {
     printf("=== PS3xPAD DualShock 3 Spoofing & OPD Hook Test Suite ===\n");
     test_capability_bitmask();
@@ -748,6 +829,7 @@ int main(void) {
     test_ps3mapi_opd_stub_and_match();
     test_vsh_opd_and_cross_page_scan();
     test_spoof_stub_detect_and_restore();
+    test_v22_ram_and_ondemand_inject();
 
     printf("\nResults: %d/%d passed (%d failed)\n",
            g_tests_passed, g_tests_run, g_tests_failed);

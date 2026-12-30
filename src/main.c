@@ -22,6 +22,9 @@
 #define THREAD_NAME "xpaddt"
 #define STOP_THREAD_NAME "xpadds"
 #define INJECT_THREAD_NAME "xpaddi"
+#define XPAD_POLL_STACK_SIZE   0x3000U /* 12 KB */
+#define XPAD_STOP_STACK_SIZE   0x2000U /*  8 KB */
+#define XPAD_INJECT_STACK_SIZE 0x3000U /* 12 KB */
 #define MAX_XPAD_DEV_NUM ((int32_t)(sizeof(xpad_info) / sizeof(xpad_info[0])))
 #define MAX_XPADW_DEV_NUM ((int32_t)(sizeof(xpadw_info) / sizeof(xpadw_info[0])))
 #define MAX_SWITCH_DEV_NUM ((int32_t)(sizeof(switch_info) / sizeof(switch_info[0])))
@@ -1988,12 +1991,23 @@ static int32_t sig_match(const uint32_t *buf, const uint32_t *sig, uint32_t n) {
   return 1;
 }
 
-static int32_t scan_func_range(uint32_t pid, uint32_t r_start, uint32_t r_end,
+typedef struct {
+  uint32_t page_buf[8 + 1024];
+  uint32_t opd_buf[1024];
+  uint8_t  probe[512];
+  uint32_t mod_ids[64];
+  char     mname[32];
+  char     mfile[SYS_PRX_MODULE_FILENAME_SIZE];
+  sys_prx_segment_info_t segs[10];
+  sys_prx_module_info_t  minfo;
+} spoof_scratch_t;
+
+static int32_t scan_func_range(spoof_scratch_t *sc, uint32_t pid, uint32_t r_start, uint32_t r_end,
                                const uint32_t *sig, uint32_t sig_words,
                                uint32_t *out_addrs, uint32_t max_out,
                                uint32_t *io_count, uint8_t skip_unmapped_64k) {
   // 8-word tail prefix from previous contiguous page + 1024-word (4KB) page buffer
-  static uint32_t page_buf[8 + 1024];
+  uint32_t *page_buf = sc->page_buf;
   uint32_t addr, i;
   uint32_t scan_end = 0;
   uint32_t has_prev = 0;
@@ -2050,7 +2064,7 @@ static int32_t scan_func_range(uint32_t pid, uint32_t r_start, uint32_t r_end,
   return 0;
 }
 
-static int32_t scan_eboot_exec_segments(uint32_t pid, const uint32_t *sig,
+static int32_t scan_eboot_exec_segments(spoof_scratch_t *sc, uint32_t pid, const uint32_t *sig,
                                         uint32_t sig_words, uint32_t *out_addrs,
                                         uint32_t max_out, uint32_t *io_count) {
   uint8_t ehdr[64];
@@ -2090,7 +2104,7 @@ static int32_t scan_eboot_exec_segments(uint32_t pid, const uint32_t *sig,
       uint32_t seg_start = p_vaddr & ~0xFFFu;
       uint32_t seg_end = (p_vaddr + p_memsz + 0xFFFu) & ~0xFFFu;
       if (seg_end > seg_start) {
-        int32_t sr = scan_func_range(pid, seg_start, seg_end,
+        int32_t sr = scan_func_range(sc, pid, seg_start, seg_end,
                                      sig, sig_words, out_addrs, max_out, io_count, 0);
         scanned_any = 1;
         if (sr < 0) {
@@ -2105,7 +2119,7 @@ static int32_t scan_eboot_exec_segments(uint32_t pid, const uint32_t *sig,
   return scanned_any ? 0 : -2;
 }
 
-static uint32_t find_game_funcs(uint32_t pid, uint32_t hint_addr, const uint32_t *sig,
+static uint32_t find_game_funcs(spoof_scratch_t *sc, uint32_t pid, uint32_t hint_addr, const uint32_t *sig,
                                 uint32_t sig_words, uint32_t *out_addrs, uint32_t max_out) {
   uint32_t count = 0;
   uint32_t win_start, win_end;
@@ -2118,13 +2132,13 @@ static uint32_t find_game_funcs(uint32_t pid, uint32_t hint_addr, const uint32_t
   // 1. Probe 2 MB window around hint_addr first
   win_start = (hint_addr >= 0x00100000u) ? ((hint_addr - 0x00100000u) & ~0xFFFu) : 0x00010000u;
   win_end = (hint_addr <= 0xFFEFFFFFu) ? ((hint_addr + 0x00100000u) & ~0xFFFu) : 0xFFFFF000u;
-  if (scan_func_range(pid, win_start, win_end, sig, sig_words, out_addrs, max_out, &count, 0) != 0 ||
+  if (scan_func_range(sc, pid, win_start, win_end, sig, sig_words, out_addrs, max_out, &count, 0) != 0 ||
       count > 0) {
     return count;
   }
 
   // 2. Scan only the EBOOT's executable PT_LOAD segments
-  sr = scan_eboot_exec_segments(pid, sig, sig_words, out_addrs, max_out, &count);
+  sr = scan_eboot_exec_segments(sc, pid, sig, sig_words, out_addrs, max_out, &count);
   if (sr < 0 || count > 0) {
     return count;
   }
@@ -2132,19 +2146,19 @@ static uint32_t find_game_funcs(uint32_t pid, uint32_t hint_addr, const uint32_t
   // 3. Bounded PRX scan (0x30000000..0x34000000) skipping unmapped 64 KB blocks.
   //    Do NOT brute-force 0x00010000..0x10000000 / 0x34000000..0x40000000 on
   //    PS3HEN: thousands of unmapped GET_PROC_MEM probes can panic LV2.
-  scan_func_range(pid, 0x30000000u, 0x34000000u,
+  scan_func_range(sc, pid, 0x30000000u, 0x34000000u,
                   sig, sig_words, out_addrs, max_out, &count, 1);
   return count;
 }
 
-static int32_t probe_eboot_cave(uint32_t pid, uint32_t phoff, uint32_t phnum,
+static int32_t probe_eboot_cave(spoof_scratch_t *sc, uint32_t pid, uint32_t phoff, uint32_t phnum,
                                 uint32_t skip_p, uint32_t cave, uint32_t page_end,
                                 uint32_t need_bytes) {
-  static uint8_t probe[512];
+  uint8_t *probe = sc->probe;
   uint32_t ph[14];
   uint32_t q, i;
 
-  if (need_bytes > sizeof(probe) || cave + need_bytes > page_end || cave + need_bytes < cave) {
+  if (need_bytes > sizeof(sc->probe) || cave + need_bytes > page_end || cave + need_bytes < cave) {
     return 0;
   }
   for (q = 0; q < phnum; q++) {
@@ -2174,7 +2188,7 @@ static int32_t probe_eboot_cave(uint32_t pid, uint32_t phoff, uint32_t phnum,
   return 1;
 }
 
-static uint32_t find_eboot_cave(uint32_t pid, uint32_t need_bytes) {
+static uint32_t find_eboot_cave(spoof_scratch_t *sc, uint32_t pid, uint32_t need_bytes) {
   uint8_t ehdr[64];
   uint32_t ph[14];
   uint32_t phoff, phentsize, phnum, p, pass;
@@ -2226,7 +2240,7 @@ static uint32_t find_eboot_cave(uint32_t pid, uint32_t need_bytes) {
           }
           page_end = (seg_end + 0xFFFFu) & ~0xFFFFu;
         }
-        if (probe_eboot_cave(pid, phoff, phnum, p, cave, page_end, need_bytes)) {
+        if (probe_eboot_cave(sc, pid, phoff, phnum, p, cave, page_end, need_bytes)) {
           return cave;
         }
       }
@@ -2235,12 +2249,12 @@ static uint32_t find_eboot_cave(uint32_t pid, uint32_t need_bytes) {
   return 0;
 }
 
-static uint32_t find_opd_entry_range(uint32_t pid, uint32_t start, uint32_t end, uint32_t func_addr) {
-  static uint32_t buf[1024];
+static uint32_t find_opd_entry_range(spoof_scratch_t *sc, uint32_t pid, uint32_t start, uint32_t end, uint32_t func_addr) {
+  uint32_t *buf = sc->opd_buf;
   uint32_t addr, i;
 
   for (addr = start; addr < end; addr += 0x1000u) {
-    if (ps3mapi_get_proc_mem(pid, (uint64_t)addr, buf, sizeof(buf)) != 0) {
+    if (ps3mapi_get_proc_mem(pid, (uint64_t)addr, buf, sizeof(sc->opd_buf)) != 0) {
       continue;
     }
     for (i = 0; i < 1023u; i += 2u) {
@@ -2256,18 +2270,18 @@ static uint32_t find_opd_entry_range(uint32_t pid, uint32_t start, uint32_t end,
   return 0;
 }
 
-static uint32_t find_opd_entry(uint32_t pid, uint32_t func_addr) {
+static uint32_t find_opd_entry(spoof_scratch_t *sc, uint32_t pid, uint32_t func_addr) {
   uint32_t start = func_addr & ~0xFFFu;
-  return find_opd_entry_range(pid, start, start + 0x00200000u, func_addr);
+  return find_opd_entry_range(sc, pid, start, start + 0x00200000u, func_addr);
 }
 
-static int32_t find_libio_segments(uint32_t pid, uint32_t *out_text_base, uint32_t *out_text_end,
+static int32_t find_libio_segments(spoof_scratch_t *sc, uint32_t pid, uint32_t *out_text_base, uint32_t *out_text_end,
                                    uint32_t *out_data_base, uint32_t *out_data_end) {
-  static uint32_t mod_ids[64];
-  static char mname[32];
-  static char mfile[SYS_PRX_MODULE_FILENAME_SIZE];
-  static sys_prx_segment_info_t segs[10];
-  static sys_prx_module_info_t minfo;
+  uint32_t *mod_ids = sc->mod_ids;
+  char *mname = sc->mname;
+  char *mfile = sc->mfile;
+  sys_prx_segment_info_t *segs = sc->segs;
+  sys_prx_module_info_t *minfo = &sc->minfo;
   uint32_t mi;
 
   *out_text_base = 0;
@@ -2275,7 +2289,7 @@ static int32_t find_libio_segments(uint32_t pid, uint32_t *out_text_base, uint32
   *out_data_base = 0;
   *out_data_end = 0;
 
-  memset(mod_ids, 0, sizeof(mod_ids));
+  memset(mod_ids, 0, sizeof(sc->mod_ids));
   if (ps3mapi_get_all_proc_modules(pid, mod_ids) != 0) {
     return -1;
   }
@@ -2285,27 +2299,27 @@ static int32_t find_libio_segments(uint32_t pid, uint32_t *out_text_base, uint32
     }
     ps3mapi_get_proc_module_name(pid, mod_ids[mi], mname);
     ps3mapi_get_proc_module_filename(pid, mod_ids[mi], mfile);
-    mname[sizeof(mname) - 1] = 0;
-    mfile[sizeof(mfile) - 1] = 0;
+    mname[sizeof(sc->mname) - 1] = 0;
+    mfile[sizeof(sc->mfile) - 1] = 0;
     if (strstr(mfile, "libio.sprx") != NULL || strcmp(mname, "sys_io") == 0) {
       int32_t mr;
       uint32_t si;
       xlog_proc("mem-spoof: found module", mfile[0] ? mfile : mname, mod_ids[mi]);
-      memset(&minfo, 0, sizeof(minfo));
-      memset(segs, 0, sizeof(segs));
-      memset(mfile, 0, sizeof(mfile));
-      minfo.size = sizeof(minfo);
-      minfo.filename = mfile;
-      minfo.filename_size = sizeof(mfile); /* 512 = SYS_PRX_MODULE_FILENAME_SIZE (matches webMAN) */
-      minfo.segments = segs;
-      minfo.segments_num = sizeof(segs) / sizeof(segs[0]); /* 10 (matches webMAN) */
-      mr = ps3mapi_get_proc_module_segments(pid, (int32_t)mod_ids[mi], &minfo);
+      memset(minfo, 0, sizeof(sc->minfo));
+      memset(segs, 0, sizeof(sc->segs));
+      memset(mfile, 0, sizeof(sc->mfile));
+      minfo->size = sizeof(sc->minfo);
+      minfo->filename = mfile;
+      minfo->filename_size = sizeof(sc->mfile); /* 512 = SYS_PRX_MODULE_FILENAME_SIZE (matches webMAN) */
+      minfo->segments = segs;
+      minfo->segments_num = sizeof(sc->segs) / sizeof(sc->segs[0]); /* 10 (matches webMAN) */
+      mr = ps3mapi_get_proc_module_segments(pid, (int32_t)mod_ids[mi], minfo);
       if (mr != 0) {
         xlog_code("mem-spoof: GET_PROC_MODULE_SEGMENTS failed", mr);
         return mr;
       }
-      xlog_code("mem-spoof: libio segments_num", (int32_t)minfo.segments_num);
-      for (si = 0; si < minfo.segments_num && si < 10u; si++) {
+      xlog_code("mem-spoof: libio segments_num", (int32_t)minfo->segments_num);
+      for (si = 0; si < minfo->segments_num && si < 10u; si++) {
         uint32_t sbase = (uint32_t)segs[si].base;
         uint32_t smem  = (uint32_t)segs[si].memsz;
         uint32_t send  = (sbase + smem + 0xFFFu) & ~0xFFFu;
@@ -2462,7 +2476,8 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
   uint32_t stub_buf[128]; // max 512 bytes
   uint32_t patched_any = 0;
   spoof_save_t *sv;
-  int32_t r;
+  spoof_scratch_t *sc = NULL;
+  int32_t r, rc = -2;
 
   opd_info2 = (uint32_t *)getNIDfunc("sys_io", 0xA703A51DU, 0); /* cellPadGetInfo2 */
   if (opd_info2 == NULL) {
@@ -2482,24 +2497,30 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
   memcpy(sig_info2, (const void *)(uintptr_t)vsh_info2, sizeof(sig_info2));
   memcpy(sig_extra, (const void *)(uintptr_t)vsh_extra, sizeof(sig_extra));
 
+  sc = (spoof_scratch_t *)_malloc(sizeof(spoof_scratch_t));
+  if (sc == NULL) {
+    xlog("mem-spoof: scratch alloc failed");
+    return -1;
+  }
+
   uint32_t libio_text_base = 0, libio_text_end = 0;
   uint32_t libio_data_base = 0, libio_data_end = 0;
   n_info = 0;
   n_extra = 0;
 
-  if (find_libio_segments(pid, &libio_text_base, &libio_text_end,
+  if (find_libio_segments(sc, pid, &libio_text_base, &libio_text_end,
                           &libio_data_base, &libio_data_end) == 0) {
-    scan_func_range(pid, libio_text_base, libio_text_end,
+    scan_func_range(sc, pid, libio_text_base, libio_text_end,
                     sig_info2, 8u, info_funcs, 4u, &n_info, 0);
     if (n_info > 0) {
-      scan_func_range(pid, libio_text_base, libio_text_end,
+      scan_func_range(sc, pid, libio_text_base, libio_text_end,
                       sig_extra, 8u, extra_funcs, 8u, &n_extra, 0);
     }
   }
   if (n_info == 0) {
-    n_info = find_game_funcs(pid, vsh_info2, sig_info2, 8u, info_funcs, 4u);
+    n_info = find_game_funcs(sc, pid, vsh_info2, sig_info2, 8u, info_funcs, 4u);
     if (n_info > 0) {
-      n_extra = find_game_funcs(pid, info_funcs[0], sig_extra, 8u, extra_funcs, 8u);
+      n_extra = find_game_funcs(sc, pid, info_funcs[0], sig_extra, 8u, extra_funcs, 8u);
     }
   }
   if (n_info == 0) {
@@ -2508,20 +2529,22 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
     xlog_addr("mem-spoof: sig[1]", sig_info2[1]);
     xlog_addr("mem-spoof: sig[2]", sig_info2[2]);
     xlog_addr("mem-spoof: sig[3]", sig_info2[3]);
-    return -2;
+    rc = -2;
+    goto cleanup;
   }
   xlog_code("mem-spoof: info matches found", (int32_t)n_info);
   xlog_code("mem-spoof: extra matches found", (int32_t)n_extra);
 
   cave_words = 92u; // 2 * 34 (info) + 24 (extra) = 368 bytes
-  cave = find_eboot_cave(pid, cave_words * 4u);
+  cave = find_eboot_cave(sc, pid, cave_words * 4u);
   if (cave == 0) {
     cave_words = 34u; // minimum: 136 bytes for one info hook
-    cave = find_eboot_cave(pid, cave_words * 4u);
+    cave = find_eboot_cave(sc, pid, cave_words * 4u);
   }
   if (cave == 0) {
     xlog_proc("mem-spoof: no EBOOT .text cave found in", name, pid);
-    return -2;
+    rc = -2;
+    goto cleanup;
   }
   xlog_addr("mem-spoof: using EBOOT cave at", cave);
 
@@ -2535,10 +2558,10 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
   // Patch OPDs for all matched info functions (cellPadPeriphGetInfo + cellPadGetInfo2)
   for (k = 0; k < n_info; k++) {
     uint32_t opd_addr = (libio_data_base != 0)
-                          ? find_opd_entry_range(pid, libio_data_base, libio_data_end, info_funcs[k])
+                          ? find_opd_entry_range(sc, pid, libio_data_base, libio_data_end, info_funcs[k])
                           : 0;
     if (opd_addr == 0) {
-      opd_addr = find_opd_entry(pid, info_funcs[k]);
+      opd_addr = find_opd_entry(sc, pid, info_funcs[k]);
     }
     uint32_t stub_addr;
     uint32_t words;
@@ -2553,11 +2576,13 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
     words = emit_getinfo2_opd_stub(&stub_buf[cursor], info_funcs[k]);
     if ((r = ps3mapi_set_proc_mem(pid, (uint64_t)stub_addr, &stub_buf[cursor], words * 4u)) < 0) {
       xlog_code("mem-spoof: SET_PROC_MEM stub failed", r);
-      return r;
+      rc = r;
+      goto cleanup;
     }
     if ((r = ps3mapi_set_proc_mem(pid, (uint64_t)opd_addr, &stub_addr, 4u)) < 0) {
       xlog_code("mem-spoof: SET_PROC_MEM OPD failed", r);
-      return r;
+      rc = r;
+      goto cleanup;
     }
     if (sv != NULL && sv->count < SPOOF_MAX_SAVED_OPDS) {
       sv->opd_addr[sv->count] = opd_addr;
@@ -2586,10 +2611,10 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
       continue;
     }
     opd_addr = (libio_data_base != 0)
-                 ? find_opd_entry_range(pid, libio_data_base, libio_data_end, extra_funcs[k])
+                 ? find_opd_entry_range(sc, pid, libio_data_base, libio_data_end, extra_funcs[k])
                  : 0;
     if (opd_addr == 0) {
-      opd_addr = find_opd_entry(pid, extra_funcs[k]);
+      opd_addr = find_opd_entry(sc, pid, extra_funcs[k]);
     }
     if (opd_addr == 0 || cursor + 24u > cave_words) {
       break;
@@ -2613,7 +2638,12 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
   if (!patched_any && sv != NULL) {
     spoof_save_forget(pid);
   }
-  return patched_any ? 0 : -2;
+  rc = patched_any ? 0 : -2;
+cleanup:
+  if (sc != NULL) {
+    _free(sc);
+  }
+  return rc;
 }
 
 static int32_t pid_in_list(uint32_t pid, const uint32_t *pids) {
@@ -4962,6 +4992,30 @@ static void ui_on_rumble_changed(uint8_t enabled) {
   unblock(xpad_mutex);
 }
 
+static void ui_on_auto_spoof_changed(uint8_t enabled) {
+  auto_spoof_enabled = enabled;
+}
+
+#if XPAD_AUTO_INJECT
+static uint8_t s_inject_create_failed = 0;
+
+static void ensure_inject_thread_started(void) {
+  if (inject_thread_id != (sys_ppu_thread_t)-1 || s_inject_create_failed ||
+      ps3mapi_disabled || stop_requested || !running) {
+    return;
+  }
+  if (sys_ppu_thread_create(&inject_thread_id, inject_thread, 0ULL, 1000, XPAD_INJECT_STACK_SIZE,
+                            SYS_PPU_THREAD_CREATE_JOINABLE, INJECT_THREAD_NAME) != CELL_OK) {
+    inject_thread_id = (sys_ppu_thread_t)-1;
+    s_inject_create_failed = 1;
+    g_manual_spoof_req = 0;
+    xlog("mem-spoof: thread create failed, DS3 memory spoofing disabled");
+  } else {
+    xlog("mem-spoof: inject_thread started");
+  }
+}
+#endif
+
 static void ui_on_notify(const char *msg) {
   char buf[204];
   int32_t i = 0;
@@ -5050,6 +5104,7 @@ static void xpadd_thread(uint64_t arg) {
     ui_cb.on_gyro_mode_changed = ui_on_gyro_mode_changed;
     ui_cb.on_recalibrate_gyro = ui_on_recalibrate_gyro;
     ui_cb.on_rumble_changed = ui_on_rumble_changed;
+    ui_cb.on_auto_spoof_changed = ui_on_auto_spoof_changed;
     ui_cb.on_notify = ui_on_notify;
     ui_cb.is_dongle_present = btd_is_dongle_present;
     ui_cb.is_bt_connected = btd_is_connected;
@@ -5068,6 +5123,12 @@ static void xpadd_thread(uint64_t arg) {
   // thread cannot be created, run without auto-injection rather than risk it.
   auto_inject_prx_enabled = (uint8_t)auto_inject_opted_in();
   auto_spoof_enabled = (uint8_t)auto_spoof_opted_in();
+  {
+    xpad_ui_config_t *uicfg = xmb_ui_get_config();
+    if (uicfg != NULL) {
+      uicfg->auto_spoof = auto_spoof_enabled;
+    }
+  }
   if (!auto_inject_prx_enabled) {
     xlog("auto-inject: PRX load disabled (no xpad_auto_inject.txt)");
   } else {
@@ -5078,10 +5139,10 @@ static void xpadd_thread(uint64_t arg) {
   } else {
     xlog("DS3 spoof: auto-spoof enabled (opt-in file present)");
   }
-  if (sys_ppu_thread_create(&inject_thread_id, inject_thread, 0ULL, 1000, 0x8000,
-                            SYS_PPU_THREAD_CREATE_JOINABLE, INJECT_THREAD_NAME) != CELL_OK) {
-    inject_thread_id = (sys_ppu_thread_t)-1;
-    xlog("mem-spoof: thread create failed, DS3 memory spoofing disabled");
+  if (auto_spoof_enabled || auto_inject_prx_enabled) {
+    ensure_inject_thread_started();
+  } else {
+    xlog("mem-spoof: inject_thread deferred (on-demand only)");
   }
 #endif
   while (running) {
@@ -5175,6 +5236,13 @@ static void xpadd_thread(uint64_t arg) {
     drain_rumble_queue();
 
 #if XPAD_AUTO_INJECT
+    {
+      xpad_ui_config_t *uicfg = xmb_ui_get_config();
+      if (auto_spoof_enabled || (uicfg != NULL && uicfg->auto_spoof) ||
+          auto_inject_prx_enabled || g_manual_spoof_req) {
+        ensure_inject_thread_started();
+      }
+    }
     // watchdog the injection thread: if a load_module call has been in flight
     // far longer than any healthy call takes, it is hung in the kernel. Input
     // (this thread) is unaffected; log the breadcrumb once so the debug log
@@ -5199,7 +5267,7 @@ static void xpadd_thread(uint64_t arg) {
 }
 
 int xpadd_start(uint64_t arg) {
-  sys_ppu_thread_create(&thread_id, xpadd_thread, 0ULL, -0x1d8, 0x8000, SYS_PPU_THREAD_CREATE_JOINABLE, THREAD_NAME);
+  sys_ppu_thread_create(&thread_id, xpadd_thread, 0ULL, -0x1d8, XPAD_POLL_STACK_SIZE, SYS_PPU_THREAD_CREATE_JOINABLE, THREAD_NAME);
   _sys_ppu_thread_exit(0);
   return(SYS_PRX_RESIDENT);
 }
@@ -5251,7 +5319,7 @@ int xpadd_stop(void) {
   sys_ppu_thread_t t;
   uint64_t exit_code = 0;
 
-  sys_ppu_thread_create(&t, xpadd_stop_thread, 0ULL, 0, 0x8000, SYS_PPU_THREAD_CREATE_JOINABLE, STOP_THREAD_NAME);
+  sys_ppu_thread_create(&t, xpadd_stop_thread, 0ULL, 0, XPAD_STOP_STACK_SIZE, SYS_PPU_THREAD_CREATE_JOINABLE, STOP_THREAD_NAME);
   sys_ppu_thread_join(t, &exit_code);
   if (exit_code != 0) {
     _sys_ppu_thread_exit(SYS_PRX_STOP_ERROR);

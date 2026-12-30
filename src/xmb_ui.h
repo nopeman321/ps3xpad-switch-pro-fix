@@ -42,6 +42,7 @@ typedef enum {
   UI_ITEM_SWAP_TRIGGERS,
   UI_ITEM_RUMBLE,
   UI_ITEM_RECAL_GYRO,
+  UI_ITEM_AUTO_SPOOF,
   UI_ITEM_CLOSE,
   UI_ITEM_COUNT
 } xmb_ui_item_t;
@@ -53,6 +54,7 @@ typedef struct {
   uint8_t gyro_mode;      /* XPAD_GYRO_OFF, XPAD_GYRO_HOLD_ZL, XPAD_GYRO_ALWAYS */
   uint8_t swap_triggers;  /* 0 = Normal, 1 = Swap L1/R1 <-> L2/R2 */
   uint8_t rumble_enabled; /* 1 = Enabled, 0 = Muted */
+  uint8_t auto_spoof;     /* 0 = Manual (Capture / combo), 1 = Auto-spoof games */
 } xpad_ui_config_t;
 
 /* Action callback invoked when user triggers an option in the overlay */
@@ -62,6 +64,7 @@ typedef struct {
   void (*on_gyro_mode_changed)(uint8_t new_mode);
   void (*on_recalibrate_gyro)(void);
   void (*on_rumble_changed)(uint8_t enabled);
+  void (*on_auto_spoof_changed)(uint8_t enabled);
   void (*on_notify)(const char *msg);
   int32_t (*is_dongle_present)(void);
   int32_t (*is_bt_connected)(void);

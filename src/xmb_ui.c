@@ -168,6 +168,7 @@ void xmb_ui_init(const xmb_ui_callbacks_t *cb) {
   s_ui.cfg.gyro_mode = XPAD_GYRO_OFF;
   s_ui.cfg.swap_triggers = 0;
   s_ui.cfg.rumble_enabled = 1;
+  s_ui.cfg.auto_spoof = 0;
   if (cb != NULL) {
     s_ui.cb = *cb;
   }
@@ -331,6 +332,17 @@ static void ui_activate_item(int32_t idx, int32_t dir) {
       break;
     }
 
+    case UI_ITEM_AUTO_SPOOF: {
+      s_ui.cfg.auto_spoof = s_ui.cfg.auto_spoof ? 0 : 1;
+      if (s_ui.cb.on_auto_spoof_changed != NULL) {
+        s_ui.cb.on_auto_spoof_changed(s_ui.cfg.auto_spoof);
+      }
+      ui_notify(s_ui.cfg.auto_spoof
+                  ? "XPAD: DS3 Spoof -> AUTO (Opt-In)"
+                  : "XPAD: DS3 Spoof -> MANUAL (Capture Btn)");
+      break;
+    }
+
     case UI_ITEM_CLOSE: {
       if (dir == 0) {
         xmb_ui_close();
@@ -452,6 +464,11 @@ static void get_item_text(int32_t idx, const char **label, const char **val, uin
       *label = "RECALIBRATE GYRO";
       *val = "[ZERO BIAS]";
       break;
+    case UI_ITEM_AUTO_SPOOF:
+      *label = "AUTO DS3 SPOOF";
+      *val = s_ui.cfg.auto_spoof ? "[AUTO]" : "[MANUAL]";
+      *val_col = s_ui.cfg.auto_spoof ? UI_COL_ACTIVE : UI_COL_MUTED;
+      break;
     case UI_ITEM_CLOSE:
     default:
       *label = "CLOSE OVERLAY";
@@ -460,8 +477,6 @@ static void get_item_text(int32_t idx, const char **label, const char **val, uin
       break;
   }
 }
-
-static uint32_t s_row_buf[720];
 
 static void row_fill(uint32_t *row, int32_t win_w, int32_t row_y,
                      int32_t x, int32_t y, int32_t w, int32_t h, uint32_t col) {
@@ -525,6 +540,11 @@ void xmb_ui_render_to_buffer(uint32_t *fb, uint32_t width, uint32_t height, uint
   uint32_t stride_px;
   const char *dongle_str = "NO DONGLE";
   uint32_t dongle_col;
+  union {
+    uint64_t align64;
+    uint32_t px[720];
+  } row_buf_u;
+  uint32_t *row_buf = row_buf_u.px;
 
   if (!s_ui.is_open || fb == NULL || width < 320 || height < 240 || pitch_bytes < width * 4U) {
     return;
@@ -565,26 +585,26 @@ void xmb_ui_render_to_buffer(uint32_t *fb, uint32_t width, uint32_t height, uint
     /* Base background or header fill */
     uint32_t bg = (ry < header_h) ? UI_COL_HEADER : UI_COL_BG;
     for (i = 0; i < win_w; i++) {
-      s_row_buf[i] = bg;
+      row_buf[i] = bg;
     }
 
     /* Outer neon purple border (2px * scale) */
-    row_fill(s_row_buf, win_w, ry, 0, 0, win_w, 2 * scale, UI_COL_BORDER);
-    row_fill(s_row_buf, win_w, ry, 0, win_h - 2 * scale, win_w, 2 * scale, UI_COL_BORDER);
-    row_fill(s_row_buf, win_w, ry, 0, 0, 2 * scale, win_h, UI_COL_BORDER);
-    row_fill(s_row_buf, win_w, ry, win_w - 2 * scale, 0, 2 * scale, win_h, UI_COL_BORDER);
+    row_fill(row_buf, win_w, ry, 0, 0, win_w, 2 * scale, UI_COL_BORDER);
+    row_fill(row_buf, win_w, ry, 0, win_h - 2 * scale, win_w, 2 * scale, UI_COL_BORDER);
+    row_fill(row_buf, win_w, ry, 0, 0, 2 * scale, win_h, UI_COL_BORDER);
+    row_fill(row_buf, win_w, ry, win_w - 2 * scale, 0, 2 * scale, win_h, UI_COL_BORDER);
 
     /* Header title & divider */
-    row_text(s_row_buf, win_w, ry, pad_x, 10 * scale,
+    row_text(row_buf, win_w, ry, pad_x, 10 * scale,
              "XPAD://TERM_UI", UI_COL_TEXT, scale);
-    row_fill(s_row_buf, win_w, ry, 2 * scale, y_cur, win_w - 4 * scale, scale, UI_COL_BORDER);
+    row_fill(row_buf, win_w, ry, 2 * scale, y_cur, win_w - 4 * scale, scale, UI_COL_BORDER);
 
     /* Live status bar */
-    row_text(s_row_buf, win_w, ry, pad_x, y_cur + 6 * scale, "BT DONGLE:", UI_COL_MUTED, scale);
-    row_text(s_row_buf, win_w, ry, pad_x + (11 * 8 * scale), y_cur + 6 * scale,
+    row_text(row_buf, win_w, ry, pad_x, y_cur + 6 * scale, "BT DONGLE:", UI_COL_MUTED, scale);
+    row_text(row_buf, win_w, ry, pad_x + (11 * 8 * scale), y_cur + 6 * scale,
              dongle_str, dongle_col, scale);
     y_cur += status_sep_h;
-    row_fill(s_row_buf, win_w, ry, pad_x, y_cur, win_w - 2 * pad_x, scale, UI_COL_BORDER_INNER);
+    row_fill(row_buf, win_w, ry, pad_x, y_cur, win_w - 2 * pad_x, scale, UI_COL_BORDER_INNER);
     y_cur += status_gap_h;
 
     /* Menu rows */
@@ -599,26 +619,26 @@ void xmb_ui_render_to_buffer(uint32_t *fb, uint32_t width, uint32_t height, uint
         get_item_text(i, &label, &val, &val_col);
 
         if (i == s_ui.selected) {
-          row_fill(s_row_buf, win_w, ry, 4 * scale, y_cur, win_w - 8 * scale, row_h - 2 * scale, UI_COL_SEL_BG);
-          row_fill(s_row_buf, win_w, ry, 4 * scale, y_cur, 3 * scale, row_h - 2 * scale, UI_COL_SEL_ACCENT);
-          row_text(s_row_buf, win_w, ry, pad_x, y_cur + 5 * scale, ">", UI_COL_SEL_ACCENT, scale);
+          row_fill(row_buf, win_w, ry, 4 * scale, y_cur, win_w - 8 * scale, row_h - 2 * scale, UI_COL_SEL_BG);
+          row_fill(row_buf, win_w, ry, 4 * scale, y_cur, 3 * scale, row_h - 2 * scale, UI_COL_SEL_ACCENT);
+          row_text(row_buf, win_w, ry, pad_x, y_cur + 5 * scale, ">", UI_COL_SEL_ACCENT, scale);
         }
 
-        row_text(s_row_buf, win_w, ry, pad_x + 12 * scale, y_cur + 5 * scale, label, UI_COL_TEXT, scale);
+        row_text(row_buf, win_w, ry, pad_x + 12 * scale, y_cur + 5 * scale, label, UI_COL_TEXT, scale);
         val_len = (int32_t)strlen(val);
         val_x = win_w - pad_x - (val_len * 8 * scale);
-        row_text(s_row_buf, win_w, ry, val_x, y_cur + 5 * scale, val, val_col, scale);
+        row_text(row_buf, win_w, ry, val_x, y_cur + 5 * scale, val, val_col, scale);
       }
       y_cur += row_h;
     }
 
     /* Footer */
-    row_fill(s_row_buf, win_w, ry, pad_x, footer_y, win_w - 2 * pad_x, scale, UI_COL_BORDER_INNER);
-    row_text(s_row_buf, win_w, ry,
+    row_fill(row_buf, win_w, ry, pad_x, footer_y, win_w - 2 * pad_x, scale, UI_COL_BORDER_INNER);
+    row_text(row_buf, win_w, ry,
              pad_x, footer_y + ((height <= 260) ? (4 * scale) : (7 * scale)),
              "D-PAD:NAV  A/X:SELECT  B/STAR:CLOSE", UI_COL_MUTED, scale);
 
-    copy_row_to_fb(&fb[(uint32_t)(win_y + ry) * stride_px + (uint32_t)win_x], s_row_buf, win_w);
+    copy_row_to_fb(&fb[(uint32_t)(win_y + ry) * stride_px + (uint32_t)win_x], row_buf, win_w);
   }
 }
 
@@ -703,6 +723,11 @@ void xmb_ui_render_xmb(void) {
   fb_offset = *(volatile uint32_t *)VSH_RSX_FB_OFF_ADDR;
   if ((fb_offset & 63U) != 0U ||
       (uint64_t)fb_offset + (uint64_t)h * (uint64_t)pitch > 0x0F900000ULL) {
+    if (s_rsx_paused) {
+      rsx_fifo_pause(0);
+      s_rsx_paused = 0;
+      ui_flush_pending_notify();
+    }
     return;
   }
 
