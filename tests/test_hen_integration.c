@@ -914,6 +914,51 @@ static void test_xpad_game_opd_hardening(void) {
     }
 }
 
+static void test_oneshot_inject_and_bt_keepalive_policy(void) {
+    uint32_t ka_timer = 0U;
+    int32_t fired = 0;
+    uint32_t t;
+
+    printf("\n=== 13. One-Shot inject_thread & Smart BT Keepalive Policy (Blur freeze fix) ===\n");
+
+    /* One-shot inject_thread retention policy */
+    TEST_CHECK(xpad_inject_thread_should_keep_polling(1, 0, 0, 0, 0) == 0,
+               "exits after manual one-shot request completes");
+    TEST_CHECK(xpad_inject_thread_should_keep_polling(1, 0, 0, 0, 1) == 1,
+               "stays alive while another manual request is pending");
+    TEST_CHECK(xpad_inject_thread_should_keep_polling(1, 0, 1, 0, 0) == 1,
+               "stays alive while AUTO DS3 SPOOF is enabled");
+    TEST_CHECK(xpad_inject_thread_should_keep_polling(1, 0, 0, 1, 0) == 1,
+               "stays alive while auto_inject_prx is enabled");
+    TEST_CHECK(xpad_inject_thread_should_keep_polling(1, 1, 1, 1, 1) == 0,
+               "stops immediately when ps3mapi_disabled is set");
+    TEST_CHECK(xpad_inject_thread_should_keep_polling(0, 0, 1, 1, 1) == 0,
+               "stops immediately when running == 0");
+
+    /* Smart BT keepalive policy */
+    ka_timer = 0U;
+    fired = 0;
+    for (t = 0U; t < 99U; t++) {
+        fired += xpad_should_send_bt_keepalive(1, 1, 1, &ka_timer);
+    }
+    TEST_CHECK(fired == 0 && ka_timer == 99U,
+               "does not emit BT keepalive before 100 ticks");
+    TEST_CHECK(xpad_should_send_bt_keepalive(1, 1, 1, &ka_timer) == 1 && ka_timer == 0U,
+               "emits BT keepalive on tick 100 when tx_idle == 1 and resets timer");
+
+    ka_timer = 99U;
+    TEST_CHECK(xpad_should_send_bt_keepalive(1, 1, 0, &ka_timer) == 0 && ka_timer == 0U,
+               "suppresses BT keepalive when tx_idle == 0 and resets timer");
+
+    ka_timer = 99U;
+    TEST_CHECK(xpad_should_send_bt_keepalive(0, 1, 1, &ka_timer) == 0 && ka_timer == 99U,
+               "ignores keepalive for wired USB controller");
+    TEST_CHECK(xpad_should_send_bt_keepalive(1, 0, 1, &ka_timer) == 0 && ka_timer == 99U,
+               "ignores keepalive before Switch Pro init reaches DONE");
+    TEST_CHECK(xpad_should_send_bt_keepalive(1, 1, 1, NULL) == 0,
+               "rejects NULL timer pointer safely");
+}
+
 /* ------------------------------------------------------------------------- */
 /* Main Runner                                                               */
 /* ------------------------------------------------------------------------- */
@@ -934,6 +979,7 @@ int main(void) {
     test_libc_corrected_functions();
     test_fast_boot_and_unload_phase_diag();
     test_xpad_game_opd_hardening();
+    test_oneshot_inject_and_bt_keepalive_policy();
 
     printf("\n====================================================================\n");
     printf(" SUMMARY: %d/%d tests passed (%d failed)\n",

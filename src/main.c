@@ -1834,6 +1834,7 @@ static int32_t inject_log_budget = XPAD_INJECT_LOG_BUDGET;
 // vanishing silently. Written only by the injection thread, read by the poll
 // thread; a uint64_t load/store is atomic on the PPU so no lock is needed.
 static sys_ppu_thread_t inject_thread_id = (sys_ppu_thread_t)-1;
+static volatile uint8_t g_inject_thread_exited = 0;
 static volatile uint64_t inject_call_t0;
 // how long an in-flight load_module call may run before the watchdog logs it;
 // a healthy call returns in well under a second
@@ -2753,6 +2754,34 @@ static int32_t spoof_rec_has_pid(uint32_t pid) {
   return 0;
 }
 
+static void spoof_rec_clear_pid(uint32_t pid) {
+  int32_t i;
+
+  for (i = 0; i < (PS3MAPI_MAX_PROC * 4); i++) {
+    if (s_spoof_recs[i].pid == pid) {
+      memset(&s_spoof_recs[i], 0, sizeof(s_spoof_recs[i]));
+    }
+  }
+}
+
+static int32_t spoof_rec_any_live_in_mem(uint32_t pid) {
+  int32_t i;
+
+  for (i = 0; i < (PS3MAPI_MAX_PROC * 4); i++) {
+    uint32_t cur_entry = 0;
+    int32_t r;
+
+    if (s_spoof_recs[i].pid != pid || s_spoof_recs[i].opd_addr == 0) {
+      continue;
+    }
+    r = ps3mapi_get_proc_mem(pid, (uint64_t)s_spoof_recs[i].opd_addr, &cur_entry, 4u);
+    if (r < 0 || cur_entry == s_spoof_recs[i].stub_entry) {
+      return 1; /* fail closed on read error, or stub is still live */
+    }
+  }
+  return 0;
+}
+
 static int32_t spoof_rec_matches_stub(uint32_t pid, uint32_t opd_addr, uint32_t cur_entry) {
   int32_t i;
 
@@ -3305,6 +3334,10 @@ static void try_auto_inject(void) {
 
   if (manual_req) {
     if (found_game_pid != 0) {
+      if (spoof_rec_has_pid(found_game_pid) && !spoof_rec_any_live_in_mem(found_game_pid)) {
+        spoof_rec_clear_pid(found_game_pid);
+        forget_injected(found_game_pid);
+      }
       if (spoof_rec_has_pid(found_game_pid)) {
         ps3mapi_get_proc_name(found_game_pid, name);
         name[sizeof(name) - 1] = 0;
@@ -3389,17 +3422,42 @@ static int32_t auto_inject_opted_in(void) {
 // within one sleep period and exits; xpadd_stop_thread joins it.
 static void inject_thread(uint64_t arg) {
   int32_t t;
+  xpad_ui_config_t *uicfg;
+  uint8_t do_auto;
   (void)arg;
   while (running && !ps3mapi_disabled) {
-    for (t = 0; t < 10 && running && !ps3mapi_disabled && !g_manual_spoof_req; t++) {
-      sys_timer_usleep(200000);
+    if (g_manual_spoof_req) {
+      try_auto_inject();
+    } else {
+      for (t = 0; t < 10 && running && !ps3mapi_disabled && !g_manual_spoof_req; t++) {
+        uicfg = xmb_ui_get_config();
+        do_auto = (uint8_t)(auto_spoof_enabled || (uicfg != NULL && uicfg->auto_spoof));
+        if (!do_auto && !auto_inject_prx_enabled) {
+          break;
+        }
+        sys_timer_usleep(200000);
+      }
+      if (!running || ps3mapi_disabled) {
+        break;
+      }
+      uicfg = xmb_ui_get_config();
+      do_auto = (uint8_t)(auto_spoof_enabled || (uicfg != NULL && uicfg->auto_spoof));
+      if (!xpad_inject_thread_should_keep_polling(running, ps3mapi_disabled, do_auto,
+                                                  auto_inject_prx_enabled, g_manual_spoof_req)) {
+        break;
+      }
+      try_auto_inject();
     }
-    if (!running || ps3mapi_disabled) {
+    uicfg = xmb_ui_get_config();
+    do_auto = (uint8_t)(auto_spoof_enabled || (uicfg != NULL && uicfg->auto_spoof));
+    if (!xpad_inject_thread_should_keep_polling(running, ps3mapi_disabled, do_auto,
+                                                auto_inject_prx_enabled, g_manual_spoof_req)) {
       break;
     }
-    try_auto_inject();
   }
   g_active_game_pid = 0;
+  __asm__ __volatile__("lwsync" ::: "memory");
+  g_inject_thread_exited = 1;
   sys_ppu_thread_exit(0);
 }
 #endif // XPAD_AUTO_INJECT
@@ -5555,6 +5613,7 @@ static void ensure_inject_thread_started(void) {
       ps3mapi_disabled || stop_requested || !running) {
     return;
   }
+  g_inject_thread_exited = 0;
   if (sys_ppu_thread_create(&inject_thread_id, inject_thread, 0ULL, 1000, XPAD_INJECT_STACK_SIZE,
                             SYS_PPU_THREAD_CREATE_JOINABLE, INJECT_THREAD_NAME) != CELL_OK) {
     inject_thread_id = (sys_ppu_thread_t)-1;
@@ -5564,6 +5623,17 @@ static void ensure_inject_thread_started(void) {
   } else {
     xlog("mem-spoof: inject_thread started");
   }
+}
+
+static void reap_inject_thread_if_done(void) {
+  uint64_t exit_code = 0;
+  if (stop_requested || inject_thread_id == (sys_ppu_thread_t)-1 || !g_inject_thread_exited) {
+    return;
+  }
+  sys_ppu_thread_join(inject_thread_id, &exit_code);
+  inject_thread_id = (sys_ppu_thread_t)-1;
+  g_inject_thread_exited = 0;
+  xlog("mem-spoof: inject_thread exited (on-demand complete)");
 }
 #endif
 
@@ -5719,6 +5789,7 @@ static void xpadd_thread(uint64_t arg) {
       }
     }
     btd_poll_tick();
+    uint8_t bt_tx_idle = (uint8_t)(btd_is_dongle_present() ? btd_is_acl_tx_idle() : 0);
     block(xpad_mutex);
     for (i = 0; i < MAX_UNIT_NUM; i++) {
       if ((unit = XPAD.units[i]) != NULL) {
@@ -5735,11 +5806,10 @@ static void xpadd_thread(uint64_t arg) {
         }
         if (unit->xtype == XTYPE_SWITCH_PRO) {
             process_swpro_init(unit);
-            if (unit->is_bt && unit->swpro_state == SWPRO_STATE_DONE) {
-              if (++unit->swpro_keepalive_timer >= 100) { /* Keepalive every 1.0 second */
-                unit->swpro_keepalive_timer = 0;
-                swpro_set_rumble(unit, unit->last_rumble_l, unit->last_rumble_r);
-              }
+            if (xpad_should_send_bt_keepalive((uint8_t)unit->is_bt,
+                                              (uint8_t)(unit->swpro_state == SWPRO_STATE_DONE),
+                                              bt_tx_idle, &unit->swpro_keepalive_timer)) {
+              swpro_set_rumble(unit, unit->last_rumble_l, unit->last_rumble_r);
             }
         }
         unit->read_input(unit, xpad_data);
@@ -5815,6 +5885,7 @@ static void xpadd_thread(uint64_t arg) {
     prev_any_unit = any_unit;
 
 #if XPAD_AUTO_INJECT
+    reap_inject_thread_if_done();
     {
       xpad_ui_config_t *uicfg = xmb_ui_get_config();
       if (auto_spoof_enabled || (uicfg != NULL && uicfg->auto_spoof) ||
@@ -5873,6 +5944,10 @@ static void xpadd_stop_thread(uint64_t arg) {
   stop_requested = 1;
   running = 0;
   sys_timer_usleep(500000);
+  if (thread_id != (sys_ppu_thread_t)-1) {
+    sys_ppu_thread_join(thread_id, &exit_code);
+    thread_id = (sys_ppu_thread_t)-1;
+  }
 #if XPAD_AUTO_INJECT
   if (inject_thread_id != (sys_ppu_thread_t)-1) {
     // the injection thread sees running == 0 on its next 2 s wake and exits.
@@ -5895,9 +5970,6 @@ static void xpadd_stop_thread(uint64_t arg) {
     inject_thread_id = (sys_ppu_thread_t)-1;
   }
 #endif
-  if (thread_id != (sys_ppu_thread_t)-1) {
-    sys_ppu_thread_join(thread_id, &exit_code);
-  }
   show_msg((char *)"XPAD Unloaded!");
   g_active_game_pid = 0;
   if (log_ok) {

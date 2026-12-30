@@ -269,4 +269,31 @@ static inline int32_t xpad_is_mem_spoof_stub_insns6(const uint32_t *insns) {
            (insns[4] == 0x7C9F2378u && insns[5] == 0x4800003Du))) ? 1 : 0;
 }
 
+/* Ephemeral one-shot inject_thread retention policy (prevents lingering thread during game launches) */
+static inline int32_t xpad_inject_thread_should_keep_polling(uint8_t running,
+                                                              uint8_t ps3mapi_disabled,
+                                                              uint8_t do_auto_spoof,
+                                                              uint8_t auto_inject_prx,
+                                                              uint8_t manual_req_pending) {
+  if (!running || ps3mapi_disabled) {
+    return 0;
+  }
+  return (do_auto_spoof || auto_inject_prx || manual_req_pending) ? 1 : 0;
+}
+
+/* Smart BT keepalive policy: suppress redundant keepalive when ACL TX is busy/queued */
+static inline int32_t xpad_should_send_bt_keepalive(uint8_t is_bt,
+                                                    uint8_t swpro_done,
+                                                    uint8_t tx_idle,
+                                                    uint32_t *io_timer) {
+  if (io_timer == 0 || !is_bt || !swpro_done) {
+    return 0;
+  }
+  if (++(*io_timer) < 100U) {
+    return 0;
+  }
+  *io_timer = 0U;
+  return tx_idle ? 1 : 0;
+}
+
 #endif /* _XPAD_POLICY_H_ */

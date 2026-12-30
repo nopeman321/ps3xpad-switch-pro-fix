@@ -122,6 +122,7 @@ int32_t btd_send_hid_report(const uint8_t *report, int32_t len);
 int32_t btd_send_hid_output(void *unit, const uint8_t *data, int32_t len);
 int32_t btd_is_dongle_present(void);
 int32_t btd_is_connected(void);
+int32_t btd_is_acl_tx_idle(void);
 const char *btd_get_status_str(void);
 void    btd_set_paused(uint8_t paused);
 void    btd_disconnect(void);
