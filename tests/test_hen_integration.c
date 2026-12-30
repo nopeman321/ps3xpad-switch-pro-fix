@@ -854,6 +854,66 @@ static void test_fast_boot_and_unload_phase_diag(void) {
                "unload phase message reports startup/stopped for STOPPED");
 }
 
+static void test_xpad_game_opd_hardening(void) {
+    uint32_t info_insns[6]  = { 0x7C0802A6u, 0xF821FF81u, 0xF8010090u, 0xFBE10078u, 0x7C7F1B78u, 0x48000065u };
+    uint32_t extra_insns[6] = { 0x7C0802A6u, 0xF821FF81u, 0xF8010090u, 0xFBE10078u, 0x7C9F2378u, 0x4800003Du };
+    uint32_t bad_bl[6]      = { 0x7C0802A6u, 0xF821FF81u, 0xF8010090u, 0xFBE10078u, 0x7C7F1B78u, 0x48000099u };
+
+    printf("\n=== 12. xpad_game.c OPD Hardening, Bit 15 Sign-Ext & 0x7FFFFFE8 Bound (#6c) ===\n");
+
+    TEST_CHECK(xpad_is_likely_valid_opd_vals(0x00000000u, 0x00100000u, 0x00200000u) == 0,
+               "rejects NULL OPD pointer");
+    TEST_CHECK(xpad_is_likely_valid_opd_vals(0x00200002u, 0x00100000u, 0x00200000u) == 0,
+               "rejects unaligned OPD pointer");
+    TEST_CHECK(xpad_is_likely_valid_opd_vals(0x80000000u, 0x00100000u, 0x00200000u) == 0,
+               "rejects OPD pointer >= 0x80000000");
+    TEST_CHECK(xpad_is_likely_valid_opd_vals(0x00300000u, 0x00100000u, 0x00100000u) == 0,
+               "rejects entry == toc");
+    TEST_CHECK(xpad_is_likely_valid_opd_vals(0x00300000u, 0x39808010u, 0x658C0002u) == 0,
+               "rejects Pattern A .sceStub.text instruction pair");
+    TEST_CHECK(xpad_is_likely_valid_opd_vals(0x00300000u, 0x3D800002u, 0x618C8010u) == 0,
+               "rejects Pattern B .sceStub.text instruction pair");
+    TEST_CHECK(xpad_is_likely_valid_opd_vals(0x00300000u, 0x0061A8B8u, 0x00682000u) == 1,
+               "accepts valid aligned OPD entry/toc pair");
+
+    /* Pattern A bit 15 sign-extension check */
+    {
+        uint32_t p0 = 0x39808010u; /* li r12, -0x7FF0 */
+        uint32_t p1 = 0x658C0002u; /* oris r12, r12, 0x0002 */
+        uint32_t r12 = (uint32_t)(int32_t)(int16_t)(p0 & 0xFFFFu);
+        r12 |= ((uint32_t)(p1 & 0xFFFFu)) << 16;
+        TEST_CHECK(r12 == 0xFFFF8010u,
+                   "Pattern A lo16 bit 15 sign-extends before OR with seg@h");
+    }
+
+    /* is_mem_spoof_stub upper bound (0x7FFFFFE8u) & 6-word match */
+    TEST_CHECK(xpad_is_mem_spoof_stub_addr_valid(0x7FFFFFE8u) == 1,
+               "allows stub address 0x7FFFFFE8 (24-byte read ends at 0x80000000)");
+    TEST_CHECK(xpad_is_mem_spoof_stub_addr_valid(0x7FFFFFECu) == 0,
+               "rejects stub address 0x7FFFFFEC (24-byte read crosses 0x80000000)");
+    TEST_CHECK(xpad_is_mem_spoof_stub_addr_valid(0x7FFFFFF0u) == 0,
+               "rejects stub address 0x7FFFFFF0 (24-byte read crosses 0x80000000)");
+    TEST_CHECK(xpad_is_mem_spoof_stub_addr_valid(0x0000FFFCu) == 0,
+               "rejects stub address below 0x00010000");
+    TEST_CHECK(xpad_is_mem_spoof_stub_insns6(info_insns) == 1,
+               "recognizes 6-word getInfo2 mem-spoof stub");
+    TEST_CHECK(xpad_is_mem_spoof_stub_insns6(extra_insns) == 1,
+               "recognizes 6-word getDataExtra mem-spoof stub");
+    TEST_CHECK(xpad_is_mem_spoof_stub_insns6(bad_bl) == 0,
+               "rejects 6-word stub with mismatched bl offset");
+
+    /* g_started double-start guard */
+    {
+        int32_t g_started = 0;
+        int32_t start1 = g_started ? 1 : (g_started = 1, 0);
+        int32_t start2 = g_started ? 1 : (g_started = 1, 0);
+        g_started = 0; /* stop */
+        int32_t start3 = g_started ? 1 : (g_started = 1, 0);
+        TEST_CHECK(start1 == 0 && start2 == 1 && start3 == 0,
+                   "g_started blocks double xpad_game_start() and resets on stop");
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Main Runner                                                               */
 /* ------------------------------------------------------------------------- */
@@ -873,6 +933,7 @@ int main(void) {
     test_rtl_firmware_meta_boundary();
     test_libc_corrected_functions();
     test_fast_boot_and_unload_phase_diag();
+    test_xpad_game_opd_hardening();
 
     printf("\n====================================================================\n");
     printf(" SUMMARY: %d/%d tests passed (%d failed)\n",

@@ -459,6 +459,9 @@ typedef struct xpad_unit {
   uint32_t swpro_keepalive_timer;
   uint8_t swpro_gyro_mode;       /* 0 = SIXAXIS only, 1 = Gyro Aim on L2/ZL, 2 = Gyro Aim Always */
   uint8_t swpro_star_prev;       /* Edge detector for Star/Capture button overlay toggle */
+  uint8_t swpro_cap_in_game;     /* Latched on Capture rising edge (per unit) */
+  uint8_t swpro_cap_hold_fired;  /* Fired once per held Capture press (per unit) */
+  uint32_t swpro_cap_hold_ticks; /* Hold report counter (per unit) */
   uint8_t spoof_combo_prev;      /* Edge detector for manual DS3 spoof toggle combo */
   uint8_t swpro_post_close_guard;/* Keeps pad neutral after overlay closes until buttons release */
   uint8_t swpro_recal_pending;   /* Pending gyro zero-bias recalibration */
@@ -470,8 +473,10 @@ typedef struct xpad_unit {
   int16_t swpro_gyr_bias_z;    /* Auto-calibration resting bias Z */
   uint8_t last_rumble_l;         /* Last left rumble value for BT keepalive */
   uint8_t last_rumble_r;         /* Last right rumble value for BT keepalive */
-  uint32_t rumble_err_backoff_ticks; /* Suppresses USB rumble retries after 0x80110001 / error */
-  uint8_t rumble_err_logged;     /* Logs once per consecutive rumble failure streak */
+  uint32_t rumble_backoff_ticks; /* Poll ticks to suppress rumble after 0x80110001 */
+  uint8_t rumble_err_count;      /* Backoff escalation level (resets on success) */
+  uint8_t rumble_err_logged;     /* Lifetime 0x80110001 log count (never reset) */
+  uint8_t rumble_was_nonzero;    /* Nonzero if last sent rumble was active */
 
   /* Buffer for interrupt transfer */
   unsigned char data[0];
@@ -1363,14 +1368,23 @@ static void data_transfer_done(int32_t result, int32_t count, void *arg) {
   unit_submit_end(unit); // this callback's reference
 }
 
-static void unit_flush_deferred_io(XPAD_UNIT_t *unit) {
-  uint8_t do_mac = 0, mac[6];
-  uint8_t do_first = 0, dump_len = 0, dump[16];
-  int32_t first_count = 0;
-  uint8_t do_in_err = 0, do_out_err = 0;
-  int32_t in_err_code = 0, out_err_code = 0;
-  uint16_t vid, pid;
+typedef struct {
+  uint8_t do_mac;
+  uint8_t mac[6];
+  uint8_t do_first;
+  uint8_t dump_len;
+  uint8_t dump[16];
+  int32_t first_count;
+  uint8_t do_in_err;
+  int32_t in_err_code;
+  uint8_t do_out_err;
+  int32_t out_err_code;
+  uint16_t vid;
+  uint16_t pid;
+} unit_deferred_io_t;
 
+static void unit_take_deferred_io(XPAD_UNIT_t *unit, unit_deferred_io_t *out) {
+  memset(out, 0, sizeof(*out));
   if (unit == NULL) {
     return;
   }
@@ -1378,69 +1392,95 @@ static void unit_flush_deferred_io(XPAD_UNIT_t *unit) {
     return;
   }
   if (unit->pending_mac_learn) {
-    memcpy(mac, unit->pending_mac, 6);
+    memcpy(out->mac, unit->pending_mac, 6);
     unit->pending_mac_learn = 0;
-    do_mac = 1;
+    out->do_mac = 1;
   }
   if (unit->pending_first_log) {
-    dump_len = unit->first_dump_len;
-    if (dump_len > 16) {
-      dump_len = 16;
+    out->dump_len = unit->first_dump_len;
+    if (out->dump_len > 16) {
+      out->dump_len = 16;
     }
-    if (dump_len > 0) {
-      memcpy(dump, unit->first_dump, dump_len);
+    if (out->dump_len > 0) {
+      memcpy(out->dump, unit->first_dump, out->dump_len);
     }
-    first_count = unit->first_in_count;
+    out->first_count = unit->first_in_count;
     unit->pending_first_log = 0;
-    do_first = 1;
+    out->do_first = 1;
   }
   if (unit->pending_in_err) {
-    in_err_code = unit->pending_in_err_code;
+    out->in_err_code = unit->pending_in_err_code;
     unit->pending_in_err = 0;
-    do_in_err = 1;
+    out->do_in_err = 1;
   }
   if (unit->pending_out_err) {
-    out_err_code = unit->pending_out_err_code;
+    out->out_err_code = unit->pending_out_err_code;
     unit->pending_out_err = 0;
-    do_out_err = 1;
+    out->do_out_err = 1;
   }
-  vid = unit->vid;
-  pid = unit->pid;
+  out->vid = unit->vid;
+  out->pid = unit->pid;
   (void)unlock_safe(unit->rb_mutex);
+}
 
-  if (do_mac) {
-    btd_learn_controller_mac(mac);
+static void unit_emit_deferred_io(const unit_deferred_io_t *io) {
+  if (io == NULL) {
+    return;
   }
-  if (do_first) {
+  if (io->do_mac) {
+    btd_learn_controller_mac(io->mac);
+  }
+  if (io->do_first) {
     char hex[160], *h = hex;
     uint8_t i;
-    for (i = 0; i < dump_len; i++) {
-      h = append_hex8(h, dump[i]);
+    for (i = 0; i < io->dump_len; i++) {
+      h = append_hex8(h, io->dump[i]);
     }
     *h = '\0';
-    xlog_dev("FIRST INPUT REPORT (16 bytes) for", vid, pid, 0);
+    xlog_dev("FIRST INPUT REPORT (16 bytes) for", io->vid, io->pid, 0);
     xlog(hex);
-    xlog_dev("first input report received from", vid, pid, first_count);
+    xlog_dev("first input report received from", io->vid, io->pid, io->first_count);
   }
-  if (do_in_err) {
-    xlog_dev("input transfer error on", vid, pid, in_err_code);
+  if (io->do_in_err) {
+    xlog_dev("input transfer error on", io->vid, io->pid, io->in_err_code);
   }
-  if (do_out_err) {
-    xlog_dev("OUT transfer failed for", vid, pid, out_err_code);
+  if (io->do_out_err) {
+    xlog_dev("OUT transfer failed for", io->vid, io->pid, io->out_err_code);
   }
+}
+
+static int32_t swpro_should_send_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval, uint8_t cfg_enabled) {
+  (void)lval;
+  (void)rval;
+  if (unit == NULL) {
+    return 0;
+  }
+  return xpad_should_send_rumble(unit->rumble_backoff_ticks, unit->is_bt,
+                                 unit->rumble_was_nonzero, cfg_enabled);
+}
+
+static void rumble_record_not_init_err(XPAD_UNIT_t *unit) {
+  if (unit == NULL) {
+    return;
+  }
+  unit->rumble_backoff_ticks = xpad_next_rumble_backoff(&unit->rumble_err_count);
 }
 
 static void data_transfer(XPAD_UNIT_t *unit) {
   int32_t r;
-  uint16_t vid, pid;
   if (!unit_submit_begin(unit)) {
     return;
   }
-  vid = unit->vid;
-  pid = unit->pid;
   if ((r = cellUsbdInterruptTransfer(unit->i_pipe, unit->data, unit->payload, data_transfer_done, unit)) != CELL_OK) {
-    unit_submit_end(unit);
-    xlog_dev("input transfer submit failed for", vid, pid, r); // after the ref is dropped, see above
+    if (lock_safe(unit->rb_mutex) == CELL_OK) {
+      unit->pending--;
+      if (unit->dbg_err_count < 5) {
+        unit->dbg_err_count++;
+        unit->pending_in_err_code = r;
+        unit->pending_in_err = 1;
+      }
+      (void)unlock_safe(unit->rb_mutex);
+    }
   }
 }
 
@@ -1888,9 +1928,6 @@ static uint8_t g_cap_dbg_rpt = 0;
 static uint8_t g_cap_dbg_b0 = 0;
 static uint8_t g_cap_dbg_b1 = 0;
 static uint8_t g_cap_dbg_b2 = 0;
-static volatile uint32_t g_cap_hold_ticks = 0;
-static volatile uint8_t g_cap_hold_fired = 0;
-static uint8_t s_cap_in_game = 0;
 static volatile uint8_t stop_requested = 0;
 static volatile uint8_t g_plugin_phase = XPAD_PHASE_STARTING;
 static uint32_t s_pending_ui_nav = 0;
@@ -1914,17 +1951,11 @@ static uint8_t is_in_xmb(void) {
 static void swpro_handle_capture_btn_raw(XPAD_UNIT_t *unit, uint8_t star_now,
                                          uint8_t rpt_id, uint8_t b0, uint8_t b1, uint8_t b2) {
   uint8_t in_xmb_edge = 0;
-  uint8_t prev;
-  uint32_t ticks;
-  uint8_t fired;
 
   if (unit == NULL) {
     return;
   }
-  prev = unit->swpro_star_prev;
-  ticks = g_cap_hold_ticks;
-  fired = g_cap_hold_fired;
-  if (star_now && !prev) {
+  if (star_now && !unit->swpro_star_prev) {
     in_xmb_edge = is_in_xmb();
     if (!in_xmb_edge) {
       if (xmb_ui_is_open()) {
@@ -1943,12 +1974,11 @@ static void swpro_handle_capture_btn_raw(XPAD_UNIT_t *unit, uint8_t star_now,
       }
     }
   }
-  if (xpad_capture_hold_step(star_now, in_xmb_edge, &prev, &s_cap_in_game, &ticks, &fired)) {
+  if (xpad_capture_hold_step(star_now, in_xmb_edge,
+                             &unit->swpro_star_prev, &unit->swpro_cap_in_game,
+                             &unit->swpro_cap_hold_ticks, &unit->swpro_cap_hold_fired)) {
     g_manual_spoof_req = 1;
   }
-  unit->swpro_star_prev = prev;
-  g_cap_hold_ticks = ticks;
-  g_cap_hold_fired = fired;
 }
 
 static void unit_handle_spoof_combo(XPAD_UNIT_t *unit, uint8_t combo_now) {
@@ -2931,6 +2961,7 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
       goto cleanup;
     }
     if (spoof_rec_matches_stub(pid, opd_addr, orig_entry)) {
+      cursor += words;
       patched_any = 1;
       continue;
     }
@@ -3382,8 +3413,18 @@ void usb_done_cb(int32_t result, int32_t count, void *arg) {
     return;
   }
   if (result != CELL_OK && !unit->closing) {
-    unit->pending_out_err_code = result;
-    unit->pending_out_err = 1;
+    if (result == CELL_USBD_ERROR_NOT_INITIALIZED) {
+      if (unit->rumble_err_logged < RUMBLE_ERR_LOG_CAP && unit->dbg_err_count < 5) {
+        unit->rumble_err_logged++;
+        unit->dbg_err_count++;
+        unit->pending_out_err_code = result;
+        unit->pending_out_err = 1;
+      }
+    } else if (unit->dbg_err_count < 5) {
+      unit->dbg_err_count++;
+      unit->pending_out_err_code = result;
+      unit->pending_out_err = 1;
+    }
   }
   unit->out_busy = 0;
   unit->pending--;
@@ -3404,7 +3445,14 @@ static int32_t write_xpad(XPAD_UNIT_t *unit, uint8_t *data, int32_t len) {
   }
 
   if (len > XPAD_OUT_LEN) {
-    xlog_code("write_xpad failed: len > XPAD_OUT_LEN", len);
+    if (lock_safe(unit->rb_mutex) == CELL_OK) {
+      if (unit->dbg_err_count < 5) {
+        unit->dbg_err_count++;
+        unit->pending_out_err_code = len;
+        unit->pending_out_err = 1;
+      }
+      (void)unlock_safe(unit->rb_mutex);
+    }
     return(-1);
   }
   if (lock_safe(unit->rb_mutex) != CELL_OK) {
@@ -3424,11 +3472,19 @@ static int32_t write_xpad(XPAD_UNIT_t *unit, uint8_t *data, int32_t len) {
     if (lock_safe(unit->rb_mutex) == CELL_OK) {
       unit->out_busy = 0;
       unit->pending--;
+      if (r == CELL_USBD_ERROR_NOT_INITIALIZED) {
+        if (unit->rumble_err_logged < RUMBLE_ERR_LOG_CAP && unit->dbg_err_count < 5) {
+          unit->rumble_err_logged++;
+          unit->dbg_err_count++;
+          unit->pending_out_err_code = r;
+          unit->pending_out_err = 1;
+        }
+      } else if (unit->dbg_err_count < 5) {
+        unit->dbg_err_count++;
+        unit->pending_out_err_code = r;
+        unit->pending_out_err = 1;
+      }
       (void)unlock_safe(unit->rb_mutex);
-    }
-    if (unit->dbg_err_count < 5) {
-      unit->dbg_err_count++;
-      xlog_dev("LED/rumble transfer submit failed for", unit->vid, unit->pid, r);
     }
   }
   return(r);
@@ -3967,15 +4023,33 @@ static int32_t xpad_set_led(XPAD_UNIT_t *unit, uint8_t led) {
 
 static int32_t xpad_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval) {
   xpad_ui_config_t *cfg = xmb_ui_get_config();
-  if (cfg != NULL && !cfg->rumble_enabled) {
+  uint8_t cfg_enabled = (cfg == NULL || cfg->rumble_enabled) ? 1U : 0U;
+  uint8_t out[8] = {0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  int32_t r;
+
+  if (unit == NULL) {
+    return(CELL_OK);
+  }
+  if (!cfg_enabled) {
     lval = 0;
     rval = 0;
   }
-  uint8_t out[8] = {0x00, 0x08, 0x00, lval, rval, 0x00, 0x00, 0x00};
-
-  if (write_xpad(unit, out, 8) < 0) {
+  if (!swpro_should_send_rumble(unit, lval, rval, cfg_enabled)) {
+    return(CELL_OK);
+  }
+  out[3] = lval;
+  out[4] = rval;
+  r = write_xpad(unit, out, 8);
+  if (r == CELL_USBD_ERROR_NOT_INITIALIZED) {
+    rumble_record_not_init_err(unit);
     return(-1);
   }
+  if (r < 0) {
+    return(-1);
+  }
+  unit->rumble_err_count = 0;
+  unit->rumble_backoff_ticks = 0;
+  unit->rumble_was_nonzero = (uint8_t)(lval != 0 || rval != 0);
   return(CELL_OK);
 }
 // end of wired controller specific methods 
@@ -4239,17 +4313,35 @@ static int32_t xpadw_set_led(XPAD_UNIT_t *unit, uint8_t led) {
 
 static int32_t xpadw_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval) {
   xpad_ui_config_t *cfg = xmb_ui_get_config();
-  if (cfg != NULL && !cfg->rumble_enabled) {
+  uint8_t cfg_enabled = (cfg == NULL || cfg->rumble_enabled) ? 1U : 0U;
+  // full 12-byte wireless rumble command, matching the Linux xpad driver and
+  // xboxdrv; a truncated payload leaves the motors unset on many receivers
+  uint8_t out[12] = {0x00, 0x01, 0x0f, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  int32_t r;
+
+  if (unit == NULL) {
+    return(CELL_OK);
+  }
+  if (!cfg_enabled) {
     lval = 0;
     rval = 0;
   }
-  // full 12-byte wireless rumble command, matching the Linux xpad driver and
-  // xboxdrv; a truncated payload leaves the motors unset on many receivers
-  uint8_t out[12] = {0x00, 0x01, 0x0f, 0xc0, 0x00, lval, rval, 0x00, 0x00, 0x00, 0x00, 0x00};
-
-  if (write_xpad(unit, out, 12) < 0) {
+  if (!swpro_should_send_rumble(unit, lval, rval, cfg_enabled)) {
+    return(CELL_OK);
+  }
+  out[5] = lval;
+  out[6] = rval;
+  r = write_xpad(unit, out, 12);
+  if (r == CELL_USBD_ERROR_NOT_INITIALIZED) {
+    rumble_record_not_init_err(unit);
     return(-1);
   }
+  if (r < 0) {
+    return(-1);
+  }
+  unit->rumble_err_count = 0;
+  unit->rumble_backoff_ticks = 0;
+  unit->rumble_was_nonzero = (uint8_t)(lval != 0 || rval != 0);
   return(CELL_OK);
 }
 // end of wireless controller specific methods
@@ -4276,9 +4368,7 @@ static int32_t swpro_send_subcommand(XPAD_UNIT_t *unit, uint8_t subcmd, uint8_t 
   unit->swpro_counter = (uint8_t)((unit->swpro_counter + 1) & 0x0F);
 
   r = write_xpad(unit, out, SWPRO_OUT_REPORT_LEN);
-  if (r < 0) {
-      xlog_code("Switch send_subcommand write_xpad failed", r);
-  }
+  (void)r;
   return(r);
 }
 
@@ -4951,19 +5041,18 @@ static int32_t swpro_set_led(XPAD_UNIT_t *unit, uint8_t led) {
 static int32_t swpro_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval) {
   uint8_t out[SWPRO_OUT_REPORT_LEN];
   xpad_ui_config_t *cfg = xmb_ui_get_config();
+  uint8_t cfg_enabled = (cfg == NULL || cfg->rumble_enabled) ? 1U : 0U;
+  int32_t r;
 
-  if (unit == NULL || unit->closing || unit->swpro_state != SWPRO_STATE_DONE) {
+  if (unit == NULL || unit->swpro_state != SWPRO_STATE_DONE) {
     return(CELL_OK);
   }
-  if (!unit->is_bt && unit->o_pipe < 0) {
-    return(CELL_OK);
-  }
-  if (unit->rumble_err_backoff_ticks > 0) {
-    return(CELL_OK);
-  }
-  if (cfg != NULL && !cfg->rumble_enabled) {
+  if (!cfg_enabled) {
     lval = 0;
     rval = 0;
+  }
+  if (!swpro_should_send_rumble(unit, lval, rval, cfg_enabled)) {
+    return(CELL_OK);
   }
   unit->last_rumble_l = lval;
   unit->last_rumble_r = rval;
@@ -5001,25 +5090,17 @@ static int32_t swpro_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval) {
       memcpy(&out[6], &swpro_rumble_neutral[4], 4);
     }
   }
-  {
-    int32_t r = write_xpad(unit, out, 10);
-    if (r < 0) {
-      // Back off on USB errors (especially 0x80110001 during game launch / ISO
-      // mount) and defer HDD logging outside xpad_mutex so we never stall the
-      // poll thread or spam cellUsbdInterruptTransfer.
-      unit->rumble_err_backoff_ticks = (r == CELL_USBD_ERROR_NOT_INITIALIZED) ? 300U : 100U;
-      if (!unit->rumble_err_logged) {
-        unit->rumble_err_logged = 1;
-        if (lock_safe(unit->rb_mutex) == CELL_OK) {
-          unit->pending_out_err_code = r;
-          unit->pending_out_err = 1;
-          (void)unlock_safe(unit->rb_mutex);
-        }
-      }
-      return(-1);
-    }
-    unit->rumble_err_logged = 0;
+  r = write_xpad(unit, out, 10);
+  if (r == CELL_USBD_ERROR_NOT_INITIALIZED) {
+    rumble_record_not_init_err(unit);
+    return(-1);
   }
+  if (r < 0) {
+    return(-1);
+  }
+  unit->rumble_err_count = 0;
+  unit->rumble_backoff_ticks = 0;
+  unit->rumble_was_nonzero = (uint8_t)(lval != 0 || rval != 0);
   return(CELL_OK);
 }
 // end of Switch Pro controller specific methods
@@ -5445,14 +5526,21 @@ static uint8_t s_rumble_test_ticks = 0;
 static void ui_on_rumble_changed(uint8_t enabled) {
   int32_t i;
   uint8_t val = enabled ? 220 : 0;
-  s_rumble_test_ticks = enabled ? 20 : 0; /* 200ms test pulse when enabled */
+  uint8_t any_pulse = 0;
   block(xpad_mutex);
   for (i = 0; i < MAX_UNIT_NUM; i++) {
     if (XPAD.units[i] != NULL && XPAD.units[i]->set_rumble != NULL) {
+      if (enabled && XPAD.units[i]->rumble_backoff_ticks > 0) {
+        continue;
+      }
       XPAD.units[i]->set_rumble(XPAD.units[i], val, val);
+      if (enabled) {
+        any_pulse = 1;
+      }
     }
   }
   unblock(xpad_mutex);
+  s_rumble_test_ticks = (enabled && any_pulse) ? 20 : 0; /* 200ms test pulse when enabled */
 }
 
 static void ui_on_auto_spoof_changed(uint8_t enabled) {
@@ -5618,6 +5706,8 @@ static void xpadd_thread(uint64_t arg) {
   uint32_t pad_status_ticks = XPAD_PAD_STATUS_INTERVAL_TICKS - 1U;
   static uint8_t s_was_overlay_open = 0;
   while (running) {
+    unit_deferred_io_t deferred[MAX_UNIT_NUM];
+    int32_t deferred_n = 0;
     uint8_t any_unit = 0;
     int32_t active_pads = 0;
     sys_timer_usleep(xpad_poll_sleep_usec(prev_any_unit, (uint8_t)(btd_is_dongle_present() != 0)));
@@ -5633,10 +5723,16 @@ static void xpadd_thread(uint64_t arg) {
     for (i = 0; i < MAX_UNIT_NUM; i++) {
       if ((unit = XPAD.units[i]) != NULL) {
         any_unit = 1;
-        if (unit->rumble_err_backoff_ticks > 0) {
-          unit->rumble_err_backoff_ticks--;
+        if (deferred_n < MAX_UNIT_NUM) {
+          unit_deferred_io_t *slot = &deferred[deferred_n];
+          unit_take_deferred_io(unit, slot);
+          if (slot->do_mac || slot->do_first || slot->do_in_err || slot->do_out_err) {
+            deferred_n++;
+          }
         }
-        unit_flush_deferred_io(unit);
+        if (unit->rumble_backoff_ticks > 0) {
+          unit->rumble_backoff_ticks--;
+        }
         if (unit->xtype == XTYPE_SWITCH_PRO) {
             process_swpro_init(unit);
             if (unit->is_bt && unit->swpro_state == SWPRO_STATE_DONE) {
@@ -5670,6 +5766,9 @@ static void xpadd_thread(uint64_t arg) {
       }
     }
     unblock(xpad_mutex);
+    for (i = 0; i < deferred_n; i++) {
+      unit_emit_deferred_io(&deferred[i]);
+    }
     if (g_cap_dbg_pending) {
       char cdbg[128], *cm = cdbg;
       uint8_t rpt = g_cap_dbg_rpt, cb0 = g_cap_dbg_b0, cb1 = g_cap_dbg_b1, cb2 = g_cap_dbg_b2;

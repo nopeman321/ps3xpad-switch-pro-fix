@@ -35,6 +35,8 @@ if [ -z "$MAKE_BIN" ]; then
 fi
 
 export CELL_SDK
+export SCETOOL_DATA=${SCETOOL_DATA:-"$SCETOOL_DIR/data"}
+export PS3=${PS3:-"$SCETOOL_DATA"}
 export PATH="/c/usr/local/cell/host-win32/ppu/bin:/c/usr/local/cell/host-win32/bin:$SCETOOL_DIR:$PATH"
 
 echo "CELL_SDK = $CELL_SDK"
@@ -71,7 +73,15 @@ sign_and_report() {
 
 for d in src game; do
     echo "=== building $d ==="
-    ( cd "$ROOT/$d" && "$MAKE_BIN" all 2>&1 | grep -vE "Could not load|keyset for SELF|Data not encrypted" ) || true
+    rm -f "$ROOT/$d"/*.prx "$ROOT/$d"/*.sprx
+    set +e
+    ( cd "$ROOT/$d" && "$MAKE_BIN" all ) 2>&1 | grep -vE "Could not load|keyset for SELF|Data not encrypted"
+    make_rc=${PIPESTATUS[0]}
+    set -e
+    if [ "$make_rc" -ne 0 ]; then
+        echo "ERROR: build failed in $d (make exit code $make_rc)" >&2
+        exit "$make_rc"
+    fi
 done
 
 echo

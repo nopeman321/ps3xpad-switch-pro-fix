@@ -192,4 +192,81 @@ static inline int32_t xpad_combo_edge_step(uint8_t combo_now, uint8_t is_xmb_now
   return trigger;
 }
 
+/* Rumble 0x80110001 backoff & muted USB suppression */
+#define RUMBLE_BACKOFF_INITIAL_TICKS 200U  /* 2s at 10ms poll tick */
+#define RUMBLE_BACKOFF_MAX_TICKS     1000U /* 10s cap at 10ms poll tick */
+#define RUMBLE_ERR_LOG_CAP           3U    /* max lifetime 0x80110001 logs per pad */
+
+static inline int32_t xpad_should_send_rumble(uint32_t backoff_ticks, uint8_t is_bt,
+                                              uint8_t was_nonzero, uint8_t cfg_enabled) {
+  if (backoff_ticks > 0U) {
+    return 0;
+  }
+  if (!cfg_enabled && !is_bt && !was_nonzero) {
+    return 0;
+  }
+  return 1;
+}
+
+static inline uint32_t xpad_next_rumble_backoff(uint8_t *io_err_count) {
+  uint32_t backoff;
+  uint8_t prev = (io_err_count != 0) ? *io_err_count : 0U;
+  if (prev == 0U) {
+    backoff = RUMBLE_BACKOFF_INITIAL_TICKS;
+  } else if (prev == 1U) {
+    backoff = RUMBLE_BACKOFF_INITIAL_TICKS * 2U;
+  } else if (prev == 2U) {
+    backoff = RUMBLE_BACKOFF_INITIAL_TICKS * 4U;
+  } else {
+    backoff = RUMBLE_BACKOFF_MAX_TICKS;
+  }
+  if (io_err_count != 0 && *io_err_count < RUMBLE_ERR_LOG_CAP) {
+    (*io_err_count)++;
+  }
+  return backoff;
+}
+
+/* xpad_game.c OPD validation & mem-spoof stub detection bounds */
+static inline int32_t xpad_is_likely_valid_opd_vals(uintptr_t opd_addr,
+                                                    uint32_t entry,
+                                                    uint32_t toc) {
+  if (opd_addr < 0x00010000u || opd_addr > 0x7FFFFFF8u || (opd_addr & 3u) != 0) {
+    return 0;
+  }
+  if (entry < 0x00010000u || entry >= 0x80000000u || (entry & 3u) != 0) {
+    return 0;
+  }
+  if (toc < 0x00010000u || toc >= 0x80000000u || (toc & 3u) != 0) {
+    return 0;
+  }
+  if (entry == toc) {
+    return 0;
+  }
+  /* Reject .sceStub.text Pattern A or Pattern B instruction pairs */
+  if ((entry & 0xFFFF0000u) == 0x39800000u && (toc & 0xFFFF0000u) == 0x658C0000u) {
+    return 0;
+  }
+  if ((entry & 0xFFFF0000u) == 0x3D800000u && (toc & 0xFFFF0000u) == 0x618C0000u) {
+    return 0;
+  }
+  return 1;
+}
+
+static inline int32_t xpad_is_mem_spoof_stub_addr_valid(uint32_t entry) {
+  /* 6-instruction read = 24 bytes: entry + 0x18 must not cross 0x80000000u */
+  return (entry >= 0x00010000u && entry <= 0x7FFFFFE8u && (entry & 3u) == 0) ? 1 : 0;
+}
+
+static inline int32_t xpad_is_mem_spoof_stub_insns6(const uint32_t *insns) {
+  if (insns == 0) {
+    return 0;
+  }
+  return (insns[0] == 0x7C0802A6u && /* mflr   r0         */
+          insns[1] == 0xF821FF81u && /* stdu   r1, -0x80  */
+          insns[2] == 0xF8010090u && /* std    r0, 0x90   */
+          insns[3] == 0xFBE10078u && /* std    r31, 0x78  */
+          ((insns[4] == 0x7C7F1B78u && insns[5] == 0x48000065u) ||
+           (insns[4] == 0x7C9F2378u && insns[5] == 0x4800003Du))) ? 1 : 0;
+}
+
 #endif /* _XPAD_POLICY_H_ */

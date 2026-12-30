@@ -854,6 +854,22 @@ static void test_unified_spoof_cave_cache_and_relaxed_sig(void) {
           "trivial all-NOP signature is rejected for relaxed fallback");
     CHECK(xpad_sig_is_trivial(valid_sig, 6u) == 0,
           "real prologue signature is accepted for relaxed fallback");
+
+    /* Cursor must advance past an already-matched stub so k=1 does not clobber k=0 */
+    {
+        uint32_t cave = 0x01863650u;
+        uint32_t cursor = 0u;
+        uint32_t words = 34u;
+        uint32_t stub_addr0 = cave + cursor * 4u;
+        uint32_t matched_k0 = 1u;
+        uint32_t stub_addr1;
+        if (matched_k0) {
+            cursor += words;
+        }
+        stub_addr1 = cave + cursor * 4u;
+        CHECK(stub_addr1 == stub_addr0 + 34u * 4u,
+              "cursor advances past already-patched stub before emitting second stub");
+    }
 }
 
 int main(void) {

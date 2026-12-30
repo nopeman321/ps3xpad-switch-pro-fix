@@ -1747,6 +1747,65 @@ static void test_manual_spoof_triggers(void)
     CHECK_EQ(0, xpad_combo_edge_step(1U, 0U, &prev)); /* held does not repeat */
     CHECK_EQ(0, xpad_combo_edge_step(0U, 0U, &prev)); /* release clears latch */
     CHECK_EQ(1, xpad_combo_edge_step(1U, 0U, &prev)); /* second press fires again */
+
+    /* Two simultaneous Switch Pro pads: idle pad B must NOT reset pad A's hold */
+    {
+        uint8_t prev_a = 0U, in_game_a = 0U, fired_a = 0U;
+        uint32_t ticks_a = 0U;
+        uint8_t prev_b = 0U, in_game_b = 0U, fired_b = 0U;
+        uint32_t ticks_b = 0U;
+        int fired_at_a = -1;
+        for (t = 1; t <= 65; t++) {
+            if (xpad_capture_hold_step(1U, 0U, &prev_a, &in_game_a, &ticks_a, &fired_a)) {
+                fired_at_a = t;
+            }
+            (void)xpad_capture_hold_step(0U, 0U, &prev_b, &in_game_b, &ticks_b, &fired_b);
+        }
+        CHECK_EQ(60, fired_at_a);
+        CHECK_EQ(0U, ticks_b);
+    }
+}
+
+static void test_rumble_backoff_and_muted_suppression(void)
+{
+    uint8_t err_count = 0U;
+    uint32_t backoff = 0U;
+    uint8_t err_logged = 0U;
+    int i;
+
+    printf("\n[Rumble 0x80110001 backoff, muted USB suppression & lifetime log cap]\n");
+    CHECK_EQ(200U, RUMBLE_BACKOFF_INITIAL_TICKS);
+    CHECK_EQ(1000U, RUMBLE_BACKOFF_MAX_TICKS);
+    CHECK_EQ(3U, RUMBLE_ERR_LOG_CAP);
+
+    /* Backoff escalation: 200 -> 400 -> 800 -> 1000 -> 1000 */
+    backoff = xpad_next_rumble_backoff(&err_count);
+    CHECK_EQ(200U, backoff);
+    backoff = xpad_next_rumble_backoff(&err_count);
+    CHECK_EQ(400U, backoff);
+    backoff = xpad_next_rumble_backoff(&err_count);
+    CHECK_EQ(800U, backoff);
+    backoff = xpad_next_rumble_backoff(&err_count);
+    CHECK_EQ(1000U, backoff);
+    backoff = xpad_next_rumble_backoff(&err_count);
+    CHECK_EQ(1000U, backoff);
+
+    /* Lifetime log cap never resets even across success/failure oscillation */
+    for (i = 0; i < 10; i++) {
+        err_count = 0U; /* simulates success resetting backoff level */
+        (void)xpad_next_rumble_backoff(&err_count);
+        if (err_logged < RUMBLE_ERR_LOG_CAP) {
+            err_logged++;
+        }
+    }
+    CHECK_EQ(3U, err_logged);
+
+    /* Suppression while muted / backed off */
+    CHECK_EQ(0, xpad_should_send_rumble(10U, 0U, 0U, 1U)); /* backed off */
+    CHECK_EQ(0, xpad_should_send_rumble(0U, 0U, 0U, 0U));  /* muted USB, already neutral */
+    CHECK_EQ(1, xpad_should_send_rumble(0U, 0U, 1U, 0U));  /* muted USB, one stop packet */
+    CHECK_EQ(1, xpad_should_send_rumble(0U, 1U, 0U, 0U));  /* muted BT keepalive preserved */
+    CHECK_EQ(1, xpad_should_send_rumble(0U, 0U, 0U, 1U));  /* unmuted USB allowed */
 }
 
 /* ===================================================================== */
@@ -1783,6 +1842,7 @@ int main(void)
     test_vsh_idle_silence_policy();
     test_ldd_budget_and_device_overrides();
     test_manual_spoof_triggers();
+    test_rumble_backoff_and_muted_suppression();
 
     printf("\n=================================\n");
     printf("RESULT: %d passed, %d failed\n", tests_passed, tests_failed);
