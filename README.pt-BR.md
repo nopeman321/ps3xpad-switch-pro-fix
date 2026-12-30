@@ -75,9 +75,15 @@ wait 5
 /vshplugin.ps3mapi?prx=/dev_hdd0/plugins/xpad.sprx&load_slot=3
 ```
 
+### Evilnat 4.93 CFW (apenas uma entrada de carga — evitar dupla carga)
+
+No **Evilnat 4.93 CFW**, carregue `xpad.sprx` de **apenas um lugar**: `/dev_hdd0/boot_plugins.txt` **ou** `/dev_hdd0/autoexec.bat`, **nunca ambos ao mesmo tempo**. A carga dupla faz o Cobra/webMAN MOD descarregar ou substituir o slot no boot (~2,6 s, registrado como `unload requested during phase: boot settle` no `xpad.log`).
+
+A v2.2 inicia rápido (**3 s** de espera inicial + novas tentativas USBD), fica em silêncio total no XMB sem controle conectado (evitando erro de troféus `80022D03`, softlocks no criador de Memory Card PS1/PS2 e travamentos NTFS) e limita o registro integrado a **16** slots LDD no `cellUsbd`.
+
 ### Modo com fio (USB)
-1. Copie `xpad.sprx` para `/dev_hdd0/plugins/` no PS3.
-2. Configure `/dev_hdd0/boot_plugins.txt` e `/dev_hdd0/autoexec.bat` conforme acima (ou adicione `/dev_hdd0/plugins/xpad.sprx` ao `boot_plugins.txt` em CFW padrão).
+1. Copie `src/xpad.sprx` para `/dev_hdd0/plugins/xpad.sprx` no PS3.
+2. Configure `/dev_hdd0/boot_plugins.txt` e `/dev_hdd0/autoexec.bat` conforme acima (PS3HEN: apenas `autoexec.bat` adiado; CFW: **um** dos dois, nunca ambos).
 3. Reinicie o console (ou recarregue via webMAN / PS3MAPI).
 
 ### Modo sem fio (Dongle Bluetooth 5.3 Realtek RTL8761BU)
@@ -92,13 +98,14 @@ wait 5
 > (webMAN → *Game Plugins*), nunca globalmente no VSH. Colocá-lo em `boot_plugins.txt` causa
 > travamentos ao montar imagens ISO.
 
-### Overlay XMB (v1.4) e Spoofing PS3MAPI Manual (v1.5 / v2.1)
+### Overlay XMB (v1.4) e Spoofing PS3MAPI Unificado (v2.2)
 
-- **Overlay XMB (v1.4):** Exibe um menu sobreposto no XMB (estado do controle, modo ativo e opções) usando primitivas de desenho VSH sem interferir nos jogos. Pressione **Capture** no XMB para abrir/fechar.
-- **Spoofing DS3 via PS3MAPI `SET_PROC_MEM` (manual por padrão):** Para evitar travamentos ao iniciar ISOs NTFS em CFW Cobra ou homebrews, a varredura automática PS3MAPI vem **desativada por padrão** (zero chamadas syscall 8 no boot/montagem). Após o jogo carregar, **segure Capture por ~1 segundo** dentro do jogo para **alternar ON/OFF** o spoofing DS3 (cooldown de 5 s). Os OPDs originais são salvos e restaurados ao desativar.
-- **Busca exata de `libio.sprx` (`v2.1`):** Usa PS3MAPI `0x0041` + `0x0048` (com o mesmo layout `filename[512]` / `segs[10]` do webMAN MOD) para localizar diretamente os segmentos `.text` e `.data/.opd` de `libio.sprx` — funciona mesmo quando `libio.sprx` está fora dos `PT_LOAD` do `EBOOT.BIN` (ex.: `0x013E0000` em Blur) e sem varredura cega no PS3HEN.
-- Para reativar o spoofing DS3 automático ao abrir jogos, crie um arquivo vazio em `/dev_hdd0/plugins/xpad_auto_spoof.txt`.
-- **Dongles 8BitDo 2.4 GHz (`2DC8:310B` / `2DC8:3109`):** Esses dongles se apresentam como **XInput** (relatórios `00 14` de 32 bytes), não como Switch Pro HID nativo (`057E:2009`). Botões e analógicos funcionam pelo driver XInput com fio; a vibração em controles LDD requer `xpad_game.sprx` para encaminhar `cellPadSetActDirect()`. `xpad_devices.txt` não pode redirecionar `2DC8:310B` para o driver Switch Pro (que exige um endpoint HID nativo `057E:2009` de 49 bytes).
+- **Overlay XMB (v1.4+):** Exibe um menu sobreposto no XMB (estado do controle, modo ativo, vibração, giroscópio e `AUTO DS3 SPOOF`) usando primitivas VSH sem interferir nos jogos. Pressione **Capture** no XMB para abrir/fechar.
+- **Spoofing DS3 unificado via PS3MAPI `SET_PROC_MEM` (`[MANUAL]` por padrão):** O spoofing automático vem **desativado por padrão** (zero chamadas syscall 8 no boot/montagem e `inject_thread` sob demanda). Você pode ativá-lo em `AUTO DS3 SPOOF` no overlay ou criando `/dev_hdd0/plugins/xpad_auto_spoof.txt`.
+- **Atalhos manuais no jogo:** Após o jogo carregar, **segure Capture por ~1 segundo** (Switch Pro) **ou** pressione **`Start + Select + R3`** (XInput com/sem fio) / **`Plus + Minus + R3`** (Switch Pro `0x30`/`0x21`/`0x3F`) para **alternar ON/OFF** o spoofing DS3. Os OPDs originais são restaurados (fail-closed) e a cave do `EBOOT.BIN` fica em cache por PID para permitir reativação limpa (ex.: *Blur*).
+- **Pipeline de busca (`v2.2`):** Via rápida PS3MAPI `0x0041` + `0x0048` (`libio.sprx`), com fallback automático para segmentos `PT_LOAD` executáveis do `EBOOT.BIN`, espaço PRX completo (`0x30000000..0x40000000`), faixa baixa (`0x00010000..0x10000000`) e assinatura relaxada de 6 palavras verificada por OPD.
+- **Controles personalizados e overrides no `xpad_devices.txt`:** Listar um VID/PID integrado com um **`XTYPE` diferente** em `/dev_hdd0/plugins/xpad_devices.txt` substitui o driver integrado (ex.: `0x2dc8, 0x310b, 8BitDo Pro 3 (Switch mode), XTYPE_SWITCH_PRO`). `2DC8:3109` foi removido da tabela integrada para poupar slots LDD e evitar attach sem interface XInput; adicione-o explicitamente no `xpad_devices.txt` se necessário.
+- **Status do `xpad_game.sprx` (experimental no PS3HEN):** `xpad_auto_inject.txt` vem **desativado por padrão**. `xpad_game.sprx` é necessário apenas para encaminhar vibração `cellPadSetActDirect()` a controles LDD e é **experimental no PS3HEN** — injetá-lo em jogos como *Blur* pode causar crash ou tela preta tanto com `make_fself` quanto com `SIGN_GAME_SCETOOL=1`. No PS3HEN, prefira `xpad.sprx` sem `xpad_game.sprx` se algum jogo travar.
 
 ### Mapeamento de botões
 
@@ -218,10 +225,22 @@ Verifique o resultado:
 
 ```sh
 scetool -i src/xpad.sprx
+scetool -i game/xpad_game.sprx
 ```
 
-Você deve ver `Category [SELF]`, `Encrypted [YES]` em todos os segmentos e
+Para `src/xpad.sprx`, você deve ver `Category [SELF]`, `Encrypted [YES]` em todos os segmentos e
 `Signature status: OK`.
+
+Para `game/xpad_game.sprx`, `tools/build_windows.sh` usa `make_fself` por padrão
+(`Key Revision [DEBUG]`). Para gerar uma cópia `scetool -5 APP` (`Encrypted [YES]`):
+
+```sh
+SIGN_GAME_SCETOOL=1 CELL_SDK=C:/usr/local/cell sh tools/build_windows.sh
+```
+
+> **Binários autoritativos:** Use sempre `src/xpad.sprx` e `game/xpad_game.sprx`.
+> Os binários legados `xpad.sprx` e `xpad_game.sprx` na raiz permanecem intactos até
+> confirmação explícita para removê-los.
 
 ### Estrutura
 

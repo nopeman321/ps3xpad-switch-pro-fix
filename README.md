@@ -75,9 +75,15 @@ wait 5
 /vshplugin.ps3mapi?prx=/dev_hdd0/plugins/xpad.sprx&load_slot=3
 ```
 
+### Evilnat 4.93 CFW (Single Load Entry — Avoid Double Load)
+
+On **Evilnat 4.93 CFW**, load `xpad.sprx` from **only one** location — either `/dev_hdd0/boot_plugins.txt` **or** `/dev_hdd0/autoexec.bat`, **never both**. Double-loading causes Cobra/webMAN MOD to unload or replace the slot mid-boot (~2.6 s, logged as `unload requested during phase: boot settle`).
+
+v2.2 starts quickly (**3 s** boot settle + USBD retry), stays completely silent on the XMB when no controller is connected (preventing trophy error `80022D03`, PS1/PS2 Memory Card creator softlocks, and Cobra NTFS freezes), and caps built-in registrations at **16** `cellUsbd` LDD slots so other plugins retain headroom.
+
 ### Wired Mode (USB)
-1. Copy `xpad.sprx` to `/dev_hdd0/plugins/` on your PS3.
-2. Configure `/dev_hdd0/boot_plugins.txt` and `/dev_hdd0/autoexec.bat` as shown above (or add `/dev_hdd0/plugins/xpad.sprx` to `boot_plugins.txt` on standard CFW).
+1. Copy `src/xpad.sprx` to `/dev_hdd0/plugins/xpad.sprx` on your PS3.
+2. Configure `/dev_hdd0/boot_plugins.txt` and `/dev_hdd0/autoexec.bat` as shown above (PS3HEN: deferred `autoexec.bat` only; CFW: **one** of the two, never both).
 3. Reboot the console (or hot-reload via webMAN / PS3MAPI).
 
 ### Wireless Mode (Realtek RTL8761BU Bluetooth 5.3 Dongle)
@@ -91,13 +97,14 @@ wait 5
 > plugin for rumble forwarding and must be injected per-game (webMAN → *Game Plugins*),
 > not loaded globally in VSH. Having it in `boot_plugins.txt` causes crashes when mounting ISO images.
 
-### XMB Overlay (v1.4) & Manual PS3MAPI Spoofing (v1.5 / v2.1)
+### XMB Overlay (v1.4) & Unified PS3MAPI Spoofing (v2.2)
 
-- **XMB Overlay (v1.4):** Renders an in-XMB status overlay (connected controller state, battery/LEDs, and active mode) using VSH drawing primitives without interfering with game rendering. Press **Capture** in the XMB to toggle it.
-- **PS3MAPI `SET_PROC_MEM` DS3 Spoofing (manual by default):** To avoid freezing CFW Cobra/NTFS ISO launches and homebrews, automatic PS3MAPI scanning is **disabled by default** (zero syscall 8 calls during boot/mount). Once a game has loaded, **hold Capture for ~1 second** in-game to **toggle** DS3 spoofing ON/OFF (5 s cooldown). Original OPDs are saved and restored when disabled.
-- **Exact `libio.sprx` lookup (`v2.1`):** Uses PS3MAPI `0x0041` + `0x0048` (matching webMAN MOD's `filename[512]` / `segs[10]` layout) to locate the game's `libio.sprx` `.text` and `.data/.opd` segments directly — works even when `libio.sprx` is mapped outside `EBOOT.BIN` `PT_LOAD` (e.g., `0x013E0000` in Blur) with no blind scanning on PS3HEN.
-- To restore automatic DS3 spoofing on game launch, create an empty file at `/dev_hdd0/plugins/xpad_auto_spoof.txt`.
-- **8BitDo 2.4 GHz Dongles (`2DC8:310B` / `2DC8:3109`):** These dongles present as **XInput** (32-byte `00 14` reports), not native Nintendo Switch Pro HID (`057E:2009`). Buttons and sticks work through the wired XInput driver; rumble on PS3 LDD pads requires `xpad_game.sprx` to forward `cellPadSetActDirect()`. Note that `xpad_devices.txt` cannot redirect `2DC8:310B` to the Switch Pro driver (which requires a native 49-byte `057E:2009` HID endpoint).
+- **XMB Overlay (v1.4+):** Renders an in-XMB status overlay (connected controller state, mode, rumble, gyro, and `AUTO DS3 SPOOF` toggle) using VSH drawing primitives without interfering with game rendering. Press **Capture** in the XMB to toggle it.
+- **Unified PS3MAPI `SET_PROC_MEM` DS3 Spoofing (`[MANUAL]` by default):** Automatic spoofing is **OFF by default** (zero syscall 8 calls during boot/mount and `inject_thread` is only spawned on demand). You can enable it via the overlay's `AUTO DS3 SPOOF` option or by creating `/dev_hdd0/plugins/xpad_auto_spoof.txt`.
+- **Manual in-game toggle triggers:** Once a game has loaded, either **hold Capture for ~1 second** (Switch Pro) **or** press **`Start + Select + R3`** (XInput wired/wireless) / **`Plus + Minus + R3`** (Switch Pro `0x30`/`0x21`/`0x3F`) to **toggle DS3 spoofing ON/OFF**. Original OPDs are saved and restored fail-closed, and the EBOOT `.text` cave address is cached per PID so re-enabling after disabling works cleanly (e.g., *Blur*).
+- **Lookup pipeline (`v2.2`):** Fast-path PS3MAPI `0x0041` + `0x0048` (`libio.sprx` segment lookup), falling back automatically to EBOOT `PT_LOAD` executable segments, full PRX space (`0x30000000..0x40000000`), low range (`0x00010000..0x10000000`), and a relaxed 6-word OPD-verified scan.
+- **Custom Controllers & `xpad_devices.txt` overrides:** Listing a built-in VID/PID with a **different `XTYPE`** in `/dev_hdd0/plugins/xpad_devices.txt` overrides the built-in driver (e.g., `0x2dc8, 0x310b, 8BitDo Pro 3 (Switch mode), XTYPE_SWITCH_PRO`). `2DC8:3109` was removed from the built-in table to save LDD slots and avoid dead non-XInput attach; add it explicitly in `xpad_devices.txt` if needed.
+- **`xpad_game.sprx` status (experimental on PS3HEN):** `xpad_auto_inject.txt` is **OFF by default**. `xpad_game.sprx` is only needed for forwarding `cellPadSetActDirect()` rumble to LDD pads and is **experimental on PS3HEN** — injecting it into titles such as *Blur* may crash or black-screen with both `make_fself` and `SIGN_GAME_SCETOOL=1` builds. On PS3HEN, prefer `xpad.sprx` without `xpad_game.sprx` if a game freezes.
 
 ### Button layout
 
@@ -220,10 +227,22 @@ Verify the result:
 
 ```sh
 scetool -i src/xpad.sprx
+scetool -i game/xpad_game.sprx
 ```
 
-You want `Category [SELF]`, `Encrypted [YES]` on all segments, and
+For `src/xpad.sprx`, you want `Category [SELF]`, `Encrypted [YES]` on all segments, and
 `Signature status: OK`.
+
+For `game/xpad_game.sprx`, `tools/build_windows.sh` defaults to `make_fself`
+(`Key Revision [DEBUG]`). To produce a `scetool -5 APP` (`Encrypted [YES]`) copy instead:
+
+```sh
+SIGN_GAME_SCETOOL=1 CELL_SDK=C:/usr/local/cell sh tools/build_windows.sh
+```
+
+> **Authoritative binaries:** Always deploy `src/xpad.sprx` and `game/xpad_game.sprx`.
+> Legacy root-level `xpad.sprx` and `xpad_game.sprx` remain in the repo untouched pending
+> explicit confirmation to remove them.
 
 ### Layout
 
