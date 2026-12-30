@@ -39,6 +39,6 @@ all:
 	scetool -0 SELF -1 TRUE -s FALSE -2 0A -3 1070000052000001 -4 01000002 -5 APP -6 0003004000000000 -A 0001000000000000 -e $(PPU_PRX_TARGET) $(PPU_SPRX_TARGET)
 	@scetool -i $(PPU_SPRX_TARGET) | grep -q "Encrypted.*YES" || (echo "ERROR: $(PPU_SPRX_TARGET) is not encrypted/signed!" >&2; rm -f $(PPU_SPRX_TARGET); exit 1)
 
-main.o: ControlStruct.h xpad_rumble.h bt_dongle.h xmb_ui.h
+main.o: ControlStruct.h xpad_rumble.h bt_dongle.h xmb_ui.h xpad_policy.h
 
 include $(CELL_MK_DIR)/sdk.target.mk

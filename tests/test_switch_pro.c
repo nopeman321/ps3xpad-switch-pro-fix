@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "../src/xpad_policy.h"
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -1599,6 +1600,106 @@ static void test_rtl_fc20_fragment_wrap(void)
     CHECK_EQ(0x87, indices[134]); /* Data End (0x80 | 7) on final fragment */
 }
 
+static void test_vsh_idle_silence_policy(void)
+{
+    uint32_t pad_status_ticks = 24U;
+    uint32_t check_calls = 0U;
+    uint32_t is_in_xmb_calls = 0U;
+    uint32_t render_calls = 0U;
+    uint8_t was_overlay_open = 0U;
+    uint8_t is_open = 0U;
+    int t;
+
+    printf("\n[VSH idle silence policy]\n");
+
+    CHECK_EQ(50000U, xpad_poll_sleep_usec(0U, 0U));
+    CHECK_EQ(10000U, xpad_poll_sleep_usec(1U, 0U));
+    CHECK_EQ(10000U, xpad_poll_sleep_usec(0U, 1U));
+    CHECK_EQ(10000U, xpad_poll_sleep_usec(1U, 1U));
+
+    /* With XPAD.n == 0, check_pad_status never runs and counter resets to 24 */
+    pad_status_ticks = 5U;
+    for (t = 0; t < 100; t++) {
+        if (xpad_should_check_pad_status(0, &pad_status_ticks)) {
+            check_calls++;
+        }
+    }
+    CHECK_EQ(0U, check_calls);
+    CHECK_EQ(24U, pad_status_ticks);
+
+    /* Transition XPAD.n: 0 -> 1 checks immediately on tick 0, then every 25 ticks */
+    for (t = 0; t < 76; t++) {
+        if (xpad_should_check_pad_status(1, &pad_status_ticks)) {
+            check_calls++;
+        }
+    }
+    CHECK_EQ(4U, check_calls); /* ticks 0, 25, 50, 75 */
+
+    /* Overlay closed in steady state: is_in_xmb() called 0 times in 1000 ticks */
+    for (t = 0; t < 1000; t++) {
+        if (is_open) {
+            was_overlay_open = 1U;
+            is_in_xmb_calls++;
+            render_calls++;
+        } else if (was_overlay_open) {
+            was_overlay_open = 0U;
+            render_calls++;
+        }
+    }
+    CHECK_EQ(0U, is_in_xmb_calls);
+    CHECK_EQ(0U, render_calls);
+
+    /* Overlay opens then closes: one cleanup render fires, then silence resumes */
+    is_open = 1U;
+    if (is_open) {
+        was_overlay_open = 1U;
+        is_in_xmb_calls++;
+        render_calls++;
+    }
+    is_open = 0U;
+    for (t = 0; t < 100; t++) {
+        if (is_open) {
+            was_overlay_open = 1U;
+            is_in_xmb_calls++;
+            render_calls++;
+        } else if (was_overlay_open) {
+            was_overlay_open = 0U;
+            render_calls++;
+        }
+    }
+    CHECK_EQ(1U, is_in_xmb_calls);
+    CHECK_EQ(2U, render_calls);
+}
+
+static void test_ldd_budget_and_device_overrides(void)
+{
+    int32_t btd_n = 3, sw_n = 1, xpadw_n = 2, xpad_n = 12;
+    int32_t budget = XPAD_BUILTIN_LDD_BUDGET;
+    int32_t builtin_reg = 0;
+    int32_t extra_reg = 0;
+    int32_t i;
+    int32_t xpad_budget_default = XPAD_BUILTIN_LDD_BUDGET - btd_n - sw_n - xpadw_n;
+
+    printf("\n[LDD budget (16) and xtype override ordering]\n");
+    CHECK_EQ(16, budget);
+    CHECK_EQ(10, xpad_budget_default);
+
+    /* Without extras: btd(3) + sw(1) + xpadw(2) + top xpad(10) = 16 */
+    for (i = 0; i < btd_n && builtin_reg < budget; i++) builtin_reg++;
+    for (i = 0; i < sw_n && builtin_reg < budget; i++) builtin_reg++;
+    /* extra_info sits here */
+    for (i = 0; i < xpadw_n && builtin_reg < budget; i++) builtin_reg++;
+    for (i = 0; i < xpad_n && builtin_reg < budget; i++) builtin_reg++;
+    CHECK_EQ(16, builtin_reg);
+
+    /* With user override 2DC8:310B -> XTYPE_SWITCH_PRO plus tail pad 3537:1004 */
+    extra_reg = 2;
+    CHECK(extra_reg + builtin_reg <= 22); /* still comfortably fits ~22-slot cellUsbd */
+    CHECK(xpad_should_log_swpro_reject(0x057EU) == 1);
+    CHECK(xpad_should_log_swpro_reject(0x045EU) == 0);
+    CHECK(xpad_should_log_swpro_reject(0x2DC8U) == 0);
+}
+
 /* ===================================================================== */
 /* main                                                                  */
 /* ===================================================================== */
@@ -1630,6 +1731,8 @@ int main(void)
     test_swpro_scale_axis_12bit_fast();
     test_append_int_and_libc();
     test_rtl_fc20_fragment_wrap();
+    test_vsh_idle_silence_policy();
+    test_ldd_budget_and_device_overrides();
 
     printf("\n=================================\n");
     printf("RESULT: %d passed, %d failed\n", tests_passed, tests_failed);

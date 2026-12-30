@@ -18,6 +18,7 @@
 #include "xpad_rumble.h"
 #include "bt_dongle.h"
 #include "xmb_ui.h"
+#include "xpad_policy.h"
 
 #define THREAD_NAME "xpaddt"
 #define STOP_THREAD_NAME "xpadds"
@@ -287,7 +288,6 @@ static XPAD_INFO_t xpad_info[] = {
 	// CELL_USBD_ERROR_LDD_ALREADY_REGISTERED (0x80110006)
 	{0x2dc8, 0x301c, "8BitDo Ultimate 2C Wireless (2.4GHz dongle)"},
 	{0x2dc8, 0x3106, "8BitDo Ultimate Wireless / Pro 2 Wired"},
-	{0x2dc8, 0x3109, "8BitDo Ultimate Wireless (Bluetooth dongle)"},
 	{0x2dc8, 0x310a, "8BitDo Ultimate 2C Wireless (2.4GHz dongle v2)"},
 	{0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless (2.4GHz dongle)"},
 	{0x2dc8, 0x6001, "8BitDo SN30 Pro"},
@@ -929,10 +929,15 @@ static void xlog_proc(const char *what, const char *name, uint32_t pid) {
 }
 // ---------------------------------------------------------------------------
 
-// find the display name for a VID/PID across the built-in and user tables
+// find the display name for a VID/PID across user overrides and built-in tables
 static const char *find_device_name(uint16_t vid, uint16_t pid) {
   int32_t i;
 
+  for (i = 0; i < extra_count; i++) {
+    if (extra_info[i].vid == vid && extra_info[i].pid == pid) {
+      return(extra_info[i].name);
+    }
+  }
   for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
     if (xpad_info[i].vid == vid && xpad_info[i].pid == pid) {
       return(xpad_info[i].name);
@@ -946,11 +951,6 @@ static const char *find_device_name(uint16_t vid, uint16_t pid) {
   for (i = 0; i < MAX_SWITCH_DEV_NUM; i++) {
     if (switch_info[i].vid == vid && switch_info[i].pid == pid) {
       return(switch_info[i].name);
-    }
-  }
-  for (i = 0; i < extra_count; i++) {
-    if (extra_info[i].vid == vid && extra_info[i].pid == pid) {
-      return(extra_info[i].name);
     }
   }
   return(NULL);
@@ -1007,21 +1007,44 @@ static char *trim_field(char *s) {
   return(s);
 }
 
-static int32_t builtin_known(uint16_t vid, uint16_t pid) {
+static uint8_t builtin_xtype(uint16_t vid, uint16_t pid) {
   int32_t i;
+  int32_t xpad_budget_default = XPAD_BUILTIN_LDD_BUDGET - MAX_BTD_DEV_NUM - MAX_SWITCH_DEV_NUM - MAX_XPADW_DEV_NUM;
 
-  for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
+  if (xpad_budget_default > MAX_XPAD_DEV_NUM) {
+    xpad_budget_default = MAX_XPAD_DEV_NUM;
+  }
+  for (i = 0; i < xpad_budget_default; i++) {
     if (xpad_info[i].vid == vid && xpad_info[i].pid == pid) {
-      return(1);
+      return(XTYPE_XBOX360);
     }
   }
   for (i = 0; i < MAX_XPADW_DEV_NUM; i++) {
     if (xpadw_info[i].vid == vid && xpadw_info[i].pid == pid) {
-      return(1);
+      return(XTYPE_XBOX360W);
     }
   }
   for (i = 0; i < MAX_SWITCH_DEV_NUM; i++) {
     if (switch_info[i].vid == vid && switch_info[i].pid == pid) {
+      return(XTYPE_SWITCH_PRO);
+    }
+  }
+  for (i = 0; i < MAX_BTD_DEV_NUM; i++) {
+    if (btd_info[i].vid == vid && btd_info[i].pid == pid) {
+      return(XTYPE_BTD);
+    }
+  }
+  return(0);
+}
+
+static uint8_t extra_override_xtype(uint16_t vid, uint16_t pid, uint8_t *out_xtype) {
+  int32_t i;
+
+  for (i = 0; i < extra_count; i++) {
+    if (extra_info[i].vid == vid && extra_info[i].pid == pid) {
+      if (out_xtype != NULL) {
+        *out_xtype = extra_info[i].xtype;
+      }
       return(1);
     }
   }
@@ -1170,13 +1193,20 @@ static void load_extra_devices(void) {
       continue;
     }
 
-    // registering the same VID/PID twice with different LDD ops is
-    // undefined, so keep the first entry (built-ins win over the file).
-    // built-in duplicates are skipped silently - listing an already
-    // supported pad in the file is harmless
-    if (builtin_known(vid, pid)) {
-      line = next;
-      continue;
+    // Silently skip duplicates whose xtype matches an active built-in entry.
+    // When the user specifies a DIFFERENT xtype for a built-in VID/PID (e.g.
+    // 2DC8:310B XTYPE_SWITCH_PRO for 8BitDo Pro 3 in Switch mode), store it
+    // as an explicit override; register_devices() and probes honor extra_info.
+    // Unbudgeted tail entries from xpad_info[] can also be enabled here.
+    {
+      uint8_t bx = builtin_xtype(vid, pid);
+      if (bx != 0) {
+        if (bx == xtype) {
+          line = next;
+          continue;
+        }
+        xlog_dev("xpad_devices.txt overriding built-in", vid, pid, 0);
+      }
     }
     if (extra_known(vid, pid)) {
       devlist_warn(line_no, "duplicate VID/PID");
@@ -3171,15 +3201,19 @@ static int32_t xpad_probe(int32_t dev_id) {
   // make sure product id and vendor id are valid
   idVendor = SWAP16(ddesc->idVendor);
   idProduct = SWAP16(ddesc->idProduct);
+  {
+    uint8_t oxt = 0;
+    if (extra_override_xtype(idVendor, idProduct, &oxt)) {
+      if (oxt == XTYPE_XBOX360) {
+        xlog_dev("probe matched (wired, devices.txt)", idVendor, idProduct, 0);
+        return(CELL_USBD_PROBE_SUCCEEDED);
+      }
+      return(CELL_USBD_PROBE_FAILED);
+    }
+  }
   for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
     if (xpad_info[i].vid == idVendor && xpad_info[i].pid == idProduct) {
       xlog_dev("probe matched (wired)", idVendor, idProduct, 0);
-      return(CELL_USBD_PROBE_SUCCEEDED);
-    }
-  }
-  for (i = 0; i < (uint32_t)extra_count; i++) {
-    if (extra_info[i].xtype == XTYPE_XBOX360 && extra_info[i].vid == idVendor && extra_info[i].pid == idProduct) {
-      xlog_dev("probe matched (wired, devices.txt)", idVendor, idProduct, 0);
       return(CELL_USBD_PROBE_SUCCEEDED);
     }
   }
@@ -3248,17 +3282,23 @@ static int32_t xpad_attach(int32_t dev_id) {
     // no XInput interface advertised; fall back to the first interface
     // (the pre-scan behavior, minus the hard 0x81 requirement)
     if (first_if != NULL) {
-      char dbg[128], *m = dbg;
+      char dbg[160], *m = dbg;
       m = append_str(m, "attach: no XInput class interface found, falling back to first interface (cls 0x");
-      m = append_hex16(m, first_if->bInterfaceClass);
+      m = append_hex8(m, first_if->bInterfaceClass);
       m = append_str(m, " sub 0x");
-      m = append_hex16(m, USB_IF_SUBCLASS(first_if));
+      m = append_hex8(m, USB_IF_SUBCLASS(first_if));
       m = append_str(m, " proto 0x");
-      m = append_hex16(m, first_if->bInterfaceProtocol);
+      m = append_hex8(m, first_if->bInterfaceProtocol);
       m = append_str(m, ")");
       xlog(dbg);
     } else {
-      xlog("attach: no XInput class interface found, falling back to first interface");
+      xlog("attach: no XInput class interface found, no first interface");
+    }
+    // 2DC8:3109 without an XInput class triple (0xFF/0x5D/0x01) + interrupt IN
+    // must not steal a pad slot with a dead interface.
+    if (idVendor == 0x2DC8 && idProduct == 0x3109) {
+      xlog_dev("attach failed: refusing non-XInput fallback for", idVendor, idProduct, 0);
+      return(CELL_USBD_ATTACH_FAILED);
     }
     xin_if = first_if;
     ep_in = first_in;
@@ -3655,13 +3695,14 @@ static int32_t xpadw_probe(int32_t dev_id) {
   // make sure product id and vendor id are valid
   idVendor = SWAP16(ddesc->idVendor);
   idProduct = SWAP16(ddesc->idProduct);
-  for (i = 0; i < MAX_XPADW_DEV_NUM; i++) {
-    if (xpadw_info[i].vid == idVendor && xpadw_info[i].pid == idProduct) {
-      return(CELL_USBD_PROBE_SUCCEEDED);
+  {
+    uint8_t oxt = 0;
+    if (extra_override_xtype(idVendor, idProduct, &oxt)) {
+      return((oxt == XTYPE_XBOX360W) ? CELL_USBD_PROBE_SUCCEEDED : CELL_USBD_PROBE_FAILED);
     }
   }
-  for (i = 0; i < (uint32_t)extra_count; i++) {
-    if (extra_info[i].xtype == XTYPE_XBOX360W && extra_info[i].vid == idVendor && extra_info[i].pid == idProduct) {
+  for (i = 0; i < MAX_XPADW_DEV_NUM; i++) {
+    if (xpadw_info[i].vid == idVendor && xpadw_info[i].pid == idProduct) {
       return(CELL_USBD_PROBE_SUCCEEDED);
     }
   }
@@ -3866,19 +3907,25 @@ static int32_t swpro_probe(int32_t dev_id) {
   idVendor = SWAP16(ddesc->idVendor);
   idProduct = SWAP16(ddesc->idProduct);
 
+  {
+    uint8_t oxt = 0;
+    if (extra_override_xtype(idVendor, idProduct, &oxt)) {
+      if (oxt == XTYPE_SWITCH_PRO) {
+        xlog_dev("probe matched (Switch Pro, devices.txt)", idVendor, idProduct, 0);
+        return(CELL_USBD_PROBE_SUCCEEDED);
+      }
+      return(CELL_USBD_PROBE_FAILED);
+    }
+  }
   for (i = 0; i < MAX_SWITCH_DEV_NUM; i++) {
     if (switch_info[i].vid == idVendor && switch_info[i].pid == idProduct) {
       xlog_dev("probe matched (Switch Pro)", idVendor, idProduct, 0);
       return(CELL_USBD_PROBE_SUCCEEDED);
     }
   }
-  for (i = 0; i < (uint32_t)extra_count; i++) {
-    if (extra_info[i].xtype == XTYPE_SWITCH_PRO && extra_info[i].vid == idVendor && extra_info[i].pid == idProduct) {
-      xlog_dev("probe matched (Switch Pro, devices.txt)", idVendor, idProduct, 0);
-      return(CELL_USBD_PROBE_SUCCEEDED);
-    }
+  if (xpad_should_log_swpro_reject(idVendor)) {
+    xlog_dev("probe rejected: VID/PID not a Switch Pro pad", idVendor, idProduct, 0);
   }
-  xlog_dev("probe rejected: VID/PID not a Switch Pro pad", idVendor, idProduct, 0);
   return(CELL_USBD_PROBE_FAILED);
 }
 
@@ -4768,43 +4815,44 @@ static int32_t register_one(const CellUsbdLddOps *ops_template, uint16_t vid, ui
   return(r);
 }
 
-// Register every built-in and user-supplied controller VID/PID with USBD.
+// Register built-in and user-supplied controller VID/PIDs with USBD.
 // Safe to call repeatedly: entries that already registered are skipped.
+// Order: btd_info (3) -> switch_info (1) -> extra_info (user/overrides) ->
+//        xpadw_info (2) -> top xpad_info, capped at XPAD_BUILTIN_LDD_BUDGET
+//        built-ins so ~6+ cellUsbd slots remain free (zero 0x801100FF).
 static int32_t register_devices(void) {
   int32_t r, i;
+  int32_t builtin_reg = 0;
 
-  // register Bluetooth Dongle device types FIRST
+  // 1. Bluetooth Dongle device types
   for (i = 0; i < MAX_BTD_DEV_NUM; i++) {
+    if (extra_override_xtype(btd_info[i].vid, btd_info[i].pid, NULL)) {
+      continue;
+    }
+    if (builtin_reg >= XPAD_BUILTIN_LDD_BUDGET) {
+      break;
+    }
     if ((r = register_one(&btd_ops, btd_info[i].vid, btd_info[i].pid, btd_info[i].name, &btd_lddreg[i])) != CELL_OK) {
       return(r);
     }
+    builtin_reg++;
   }
 
-  // register Nintendo Switch Pro device types FIRST: the LDD table has only
-  // ~22 slots and the wired Xbox table below has ~35 entries, so a Switch
-  // Pro pad registered after the Xbox table is silently dropped when the
-  // table fills. Putting it first guarantees a slot.
+  // 2. Nintendo Switch Pro device types
   for (i = 0; i < MAX_SWITCH_DEV_NUM; i++) {
+    if (extra_override_xtype(switch_info[i].vid, switch_info[i].pid, NULL)) {
+      continue;
+    }
+    if (builtin_reg >= XPAD_BUILTIN_LDD_BUDGET) {
+      break;
+    }
     if ((r = register_one(&swpro_ops, switch_info[i].vid, switch_info[i].pid, switch_info[i].name, &switch_lddreg[i])) != CELL_OK) {
       return(r);
     }
+    builtin_reg++;
   }
 
-  // register wired Xbox controller device types
-  for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
-    if ((r = register_one(&xpad_ops, xpad_info[i].vid, xpad_info[i].pid, xpad_info[i].name, &xpad_lddreg[i])) != CELL_OK) {
-      return(r);
-    }
-  }
-
-  // register wireless Xbox controller device types
-  for (i = 0; i < MAX_XPADW_DEV_NUM; i++) {
-    if ((r = register_one(&xpadw_ops, xpadw_info[i].vid, xpadw_info[i].pid, xpadw_info[i].name, &xpadw_lddreg[i])) != CELL_OK) {
-      return(r);
-    }
-  }
-
-  // register user-supplied device types
+  // 3. User-supplied device types & explicit xtype overrides
   for (i = 0; i < extra_count; i++) {
     if (extra_info[i].xtype == XTYPE_XBOX360W) {
       r = register_one(&xpadw_ops, extra_info[i].vid, extra_info[i].pid, extra_info[i].name, &extra_lddreg[i]);
@@ -4818,6 +4866,34 @@ static int32_t register_devices(void) {
     if (r != CELL_OK) {
       return(r);
     }
+  }
+
+  // 4. Wireless Xbox 360 receiver (previously starved past the LDD table cap)
+  for (i = 0; i < MAX_XPADW_DEV_NUM; i++) {
+    if (extra_override_xtype(xpadw_info[i].vid, xpadw_info[i].pid, NULL)) {
+      continue;
+    }
+    if (builtin_reg >= XPAD_BUILTIN_LDD_BUDGET) {
+      break;
+    }
+    if ((r = register_one(&xpadw_ops, xpadw_info[i].vid, xpadw_info[i].pid, xpadw_info[i].name, &xpadw_lddreg[i])) != CELL_OK) {
+      return(r);
+    }
+    builtin_reg++;
+  }
+
+  // 5. Top wired Xbox 360 / XInput controllers up to XPAD_BUILTIN_LDD_BUDGET
+  for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
+    if (extra_override_xtype(xpad_info[i].vid, xpad_info[i].pid, NULL)) {
+      continue;
+    }
+    if (builtin_reg >= XPAD_BUILTIN_LDD_BUDGET) {
+      break;
+    }
+    if ((r = register_one(&xpad_ops, xpad_info[i].vid, xpad_info[i].pid, xpad_info[i].name, &xpad_lddreg[i])) != CELL_OK) {
+      return(r);
+    }
+    builtin_reg++;
   }
   return(CELL_OK);
 }
@@ -5145,8 +5221,13 @@ static void xpadd_thread(uint64_t arg) {
     xlog("mem-spoof: inject_thread deferred (on-demand only)");
   }
 #endif
+  uint8_t prev_any_unit = 1;
+  uint32_t pad_status_ticks = XPAD_PAD_STATUS_INTERVAL_TICKS - 1U;
+  static uint8_t s_was_overlay_open = 0;
   while (running) {
-    sys_timer_usleep(1000 * 10);
+    uint8_t any_unit = 0;
+    int32_t active_pads = 0;
+    sys_timer_usleep(xpad_poll_sleep_usec(prev_any_unit, (uint8_t)(btd_is_dongle_present() != 0)));
     {
       xpad_ui_config_t *uicfg = xmb_ui_get_config();
       if (uicfg != NULL && uicfg->conn_mode == XPAD_CONN_BLUETOOTH &&
@@ -5158,6 +5239,7 @@ static void xpadd_thread(uint64_t arg) {
     block(xpad_mutex);
     for (i = 0; i < MAX_UNIT_NUM; i++) {
       if ((unit = XPAD.units[i]) != NULL) {
+        any_unit = 1;
         if (unit->rumble_err_backoff_ticks > 0) {
           unit->rumble_err_backoff_ticks--;
         }
@@ -5174,7 +5256,10 @@ static void xpadd_thread(uint64_t arg) {
         unit->read_input(unit, xpad_data);
       }
     }
-    check_pad_status();
+    active_pads = XPAD.n;
+    if (xpad_should_check_pad_status(active_pads, &pad_status_ticks)) {
+      check_pad_status();
+    }
     if (s_rumble_test_ticks > 0) {
       s_rumble_test_ticks--;
       if (s_rumble_test_ticks == 0) {
@@ -5215,25 +5300,27 @@ static void xpadd_thread(uint64_t arg) {
       }
     }
     {
-      uint8_t any_unit = 0;
-      for (i = 0; i < MAX_UNIT_NUM; i++) {
-        if (XPAD.units[i] != NULL) {
-          any_unit = 1;
-          break;
-        }
-      }
-      if (!is_in_xmb() || !any_unit) {
-        if (xmb_ui_is_open()) {
+      uint8_t is_open = xmb_ui_is_open();
+      if (is_open) {
+        s_was_overlay_open = 1;
+        if (!any_unit || !is_in_xmb()) {
           xmb_ui_close();
+          s_was_overlay_open = 0;
+        } else {
+          xmb_ui_render_xmb();
         }
-      } else {
+      } else if (s_was_overlay_open) {
+        s_was_overlay_open = 0;
         xmb_ui_render_xmb();
       }
     }
 
     // forward rumble events from the game-process plugin to the USB pads
     // (route_rumble() takes xpad_mutex itself, so drain outside the lock)
-    drain_rumble_queue();
+    if (active_pads > 0) {
+      drain_rumble_queue();
+    }
+    prev_any_unit = any_unit;
 
 #if XPAD_AUTO_INJECT
     {
