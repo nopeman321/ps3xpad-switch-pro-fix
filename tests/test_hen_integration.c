@@ -959,54 +959,84 @@ static void test_oneshot_inject_and_bt_keepalive_policy(void) {
                "rejects NULL timer pointer safely");
 }
 
-static void test_auto_poll_gate_launch_silence(void) {
-    uint32_t launch_settle = 0U;
-    uint8_t was_in_game = 0U;
+static void test_auto_oneshot_zero_resident_policy(void) {
+    xpad_auto_oneshot_state_t st;
     uint8_t clear_stale = 0U;
-    uint32_t p;
+    const uint64_t S = 1000000ULL;
 
-    printf("\n=== 14. AUTO Mode Syscall 8 Launch-Silence Gate ===\n");
+    printf("\n=== 14. Zero-Resident-Thread One-Shot AUTO Policy (80022D03 & BO2 fix) ===\n");
 
-    TEST_CHECK(XPAD_AUTO_LAUNCH_SETTLE_POLLS == 6U,
-               "XPAD_AUTO_LAUNCH_SETTLE_POLLS is 6 (~12s silence)");
-    TEST_CHECK(XPAD_AUTO_PID_CONFIRM_POLLS == 2,
-               "XPAD_AUTO_PID_CONFIRM_POLLS is 2");
+    TEST_CHECK(XPAD_AUTO_CHECK_INTERVAL_USEC == 2000000ULL,
+               "XPAD_AUTO_CHECK_INTERVAL_USEC is 2.0 s");
+    TEST_CHECK(XPAD_AUTO_MIN_BOOT_USEC == 25000000ULL,
+               "XPAD_AUTO_MIN_BOOT_USEC is 25.0 s");
+    TEST_CHECK(XPAD_AUTO_FALLBACK_BOOT_USEC == 45000000ULL,
+               "XPAD_AUTO_FALLBACK_BOOT_USEC is 45.0 s");
 
-    /* Staying in XMB emits zero Syscall 8 */
-    TEST_CHECK(xpad_auto_poll_gate(0, 1, &launch_settle, &was_in_game, &clear_stale) == 0 &&
-               launch_settle == 0U && was_in_game == 0U && clear_stale == 0U,
-               "XMB idle blocks AUTO poll with no stale clear");
+    memset(&st, 0, sizeof(st));
 
-    /* Transition XMB -> Game: silent for first 5 polls */
-    for (p = 1U; p < XPAD_AUTO_LAUNCH_SETTLE_POLLS; p++) {
-        TEST_CHECK(xpad_auto_poll_gate(0, 0, &launch_settle, &was_in_game, &clear_stale) == 0 &&
-                   launch_settle == p && was_in_game == 1U && clear_stale == 0U,
-                   "game launch settle blocks AUTO Syscall 8 before threshold");
-    }
+    /* Disabled AUTO never queries XMB */
+    TEST_CHECK(xpad_auto_oneshot_need_xmb_query(&st, 0, 1, 10ULL * S) == 0,
+               "AUTO off never queries XMB");
 
-    /* Poll 6 opens the gate and caps launch_settle */
-    TEST_CHECK(xpad_auto_poll_gate(0, 0, &launch_settle, &was_in_game, &clear_stale) == 1 &&
-               launch_settle == XPAD_AUTO_LAUNCH_SETTLE_POLLS && was_in_game == 1U && clear_stale == 0U,
-               "poll 6 allows AUTO poll after ~12s silence");
-    TEST_CHECK(xpad_auto_poll_gate(0, 0, &launch_settle, &was_in_game, &clear_stale) == 1 &&
-               launch_settle == XPAD_AUTO_LAUNCH_SETTLE_POLLS && clear_stale == 0U,
-               "subsequent in-game polls stay allowed with launch_settle capped");
+    /* First check runs immediately, then only every >= 2.0s in XMB */
+    TEST_CHECK(xpad_auto_oneshot_need_xmb_query(&st, 1, 0, 10ULL * S) == 1,
+               "first AUTO check runs immediately");
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 1, 0, 10ULL * S, &clear_stale) == 0 &&
+               clear_stale == 0U && !st.in_game,
+               "XMB stays idle with no trigger or stale clear");
+    TEST_CHECK(xpad_auto_oneshot_need_xmb_query(&st, 1, 1, 11ULL * S) == 0,
+               "ignores button pulse inside XMB before 2.0s interval");
+    TEST_CHECK(xpad_auto_oneshot_need_xmb_query(&st, 1, 0, 12ULL * S) == 1,
+               "queries again after 2.0s interval");
 
-    /* Returning to XMB resets settle and emits clear_stale exactly once */
-    TEST_CHECK(xpad_auto_poll_gate(0, 1, &launch_settle, &was_in_game, &clear_stale) == 0 &&
-               launch_settle == 0U && was_in_game == 0U && clear_stale == 1U,
-               "Game -> XMB resets settle and requests stale clear once");
-    TEST_CHECK(xpad_auto_poll_gate(0, 1, &launch_settle, &was_in_game, &clear_stale) == 0 &&
-               launch_settle == 0U && was_in_game == 0U && clear_stale == 0U,
-               "next XMB poll does not repeat stale clear");
+    /* Transition XMB -> Game at t=12s */
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 1, 12ULL * S, &clear_stale) == 0 &&
+               st.in_game == 1U && st.game_enter_usec == 12ULL * S && st.session_fired == 0U,
+               "XMB -> Game records game_enter_usec and does not fire");
 
-    /* Manual trigger bypasses the gate immediately */
-    TEST_CHECK(xpad_auto_poll_gate(1, 0, &launch_settle, &was_in_game, &clear_stale) == 1 &&
+    /* Before +25.0s (t=36.9s), button pulse does not fire or bypass 2s cadence */
+    TEST_CHECK(xpad_auto_oneshot_need_xmb_query(&st, 1, 1, 13ULL * S) == 0,
+               "ignores early button pulse before +25s");
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 1, 36900000ULL, &clear_stale) == 0 &&
+               !st.session_fired,
+               "does not fire at +24.9s even with button pulse");
+
+    /* At +25.0s (t=37s) with no button press, still waits */
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 0, 37ULL * S, &clear_stale) == 0 &&
+               !st.session_fired,
+               "waits past +25s when no button has been pressed");
+
+    /* At +25.5s (t=37.5s, <2s since last check), button pulse queries immediately and fires once */
+    TEST_CHECK(xpad_auto_oneshot_need_xmb_query(&st, 1, 1, 37500000ULL) == 1,
+               "button pulse >= +25s triggers immediate XMB check");
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 1, 37500000ULL, &clear_stale) == 1 &&
+               st.session_fired == 1U,
+               "fires one-shot AUTO trigger once on button press >= +25s");
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 1, 70ULL * S, &clear_stale) == 0,
+               "never fires twice in same game session");
+
+    /* Returning to XMB resets session and sets clear_stale once */
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 1, 0, 72ULL * S, &clear_stale) == 0 &&
+               st.in_game == 0U && st.game_enter_usec == 0ULL && st.session_fired == 0U && clear_stale == 1U,
+               "Game -> XMB resets session state and emits clear_stale once");
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 1, 0, 74ULL * S, &clear_stale) == 0 &&
                clear_stale == 0U,
-               "manual_req bypasses launch silence in-game immediately");
-    TEST_CHECK(xpad_auto_poll_gate(1, 1, &launch_settle, &was_in_game, &clear_stale) == 1 &&
-               clear_stale == 0U,
-               "manual_req bypasses XMB block immediately");
+               "second XMB check clears clear_stale flag");
+
+    /* Hands-off fallback at +45.0s with no button press */
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 0, 100ULL * S, &clear_stale) == 0,
+               "new session starts cleanly");
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 0, 144ULL * S, &clear_stale) == 0,
+               "hands-off does not fire at +44s");
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 0, 145ULL * S, &clear_stale) == 1 &&
+               st.session_fired == 1U,
+               "hands-off fallback fires once at +45s");
+
+    /* Turning AUTO off resets state cleanly */
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 0, 0, 1, 150ULL * S, &clear_stale) == 0 &&
+               st.in_game == 0U && st.game_enter_usec == 0ULL && st.last_check_usec == 0ULL && st.session_fired == 0U,
+               "disabling AUTO resets entire state machine");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1030,7 +1060,7 @@ int main(void) {
     test_fast_boot_and_unload_phase_diag();
     test_xpad_game_opd_hardening();
     test_oneshot_inject_and_bt_keepalive_policy();
-    test_auto_poll_gate_launch_silence();
+    test_auto_oneshot_zero_resident_policy();
 
     printf("\n====================================================================\n");
     printf(" SUMMARY: %d/%d tests passed (%d failed)\n",
