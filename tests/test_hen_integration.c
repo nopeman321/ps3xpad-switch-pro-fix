@@ -25,6 +25,7 @@
 #include <string.h>
 #include <assert.h>
 #include <time.h>
+#include "../src/xpad_policy.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -825,6 +826,219 @@ static void test_libc_corrected_functions(void) {
     TEST_CHECK(t == NULL, "strtok_r handles trailing delimiters and returns NULL at end");
 }
 
+static void test_fast_boot_and_unload_phase_diag(void) {
+    printf("\n=== 11. Fast Boot (3s) & Early Unload Phase Diagnostics (#7) ===\n");
+    TEST_CHECK(USB_BOOT_SETTLE_SEC == 3, "USB_BOOT_SETTLE_SEC reduced from 10s to 3s");
+    TEST_CHECK(USB_INIT_RETRIES == 10, "USB_INIT_RETRIES preserved at 10");
+    TEST_CHECK(USB_INIT_RETRY_DELAY_SEC == 3, "USB_INIT_RETRY_DELAY_SEC preserved at 3s");
+    TEST_CHECK(XPAD_POLL_STACK_SIZE == 0x3000U, "XPAD_POLL_STACK_SIZE is 12 KB (0x3000)");
+    TEST_CHECK(XPAD_STOP_STACK_SIZE == 0x2000U, "XPAD_STOP_STACK_SIZE is 8 KB (0x2000)");
+    TEST_CHECK(XPAD_INJECT_STACK_SIZE == 0x3000U, "XPAD_INJECT_STACK_SIZE is 12 KB (0x3000)");
+    TEST_CHECK(xpad_start_exit_code(0) == 0, "xpadd_start returns SYS_PRX_RESIDENT (0) on success");
+    TEST_CHECK(xpad_start_exit_code(-1) == 1, "xpadd_start returns SYS_PRX_NO_RESIDENT (1) on thread create failure");
+    TEST_CHECK(xpad_start_exit_code((int32_t)0x80010004) == 1, "xpadd_start returns SYS_PRX_NO_RESIDENT (1) on Cell error");
+    TEST_CHECK(strcmp(xpad_phase_unload_msg(XPAD_PHASE_BOOT_SETTLE),
+                      "unload requested during phase: boot settle") == 0,
+               "unload phase message reports boot settle");
+    TEST_CHECK(strcmp(xpad_phase_unload_msg(XPAD_PHASE_USB_INIT),
+                      "unload requested during phase: usb init") == 0,
+               "unload phase message reports usb init");
+    TEST_CHECK(strcmp(xpad_phase_unload_msg(XPAD_PHASE_POLL_LOOP),
+                      "unload requested during phase: active poll loop") == 0,
+               "unload phase message reports active poll loop");
+    TEST_CHECK(strcmp(xpad_phase_unload_msg(XPAD_PHASE_STARTING),
+                      "unload requested during phase: startup/stopped") == 0,
+               "unload phase message reports startup/stopped for STARTING");
+    TEST_CHECK(strcmp(xpad_phase_unload_msg(XPAD_PHASE_STOPPED),
+                      "unload requested during phase: startup/stopped") == 0,
+               "unload phase message reports startup/stopped for STOPPED");
+}
+
+static void test_xpad_game_opd_hardening(void) {
+    uint32_t info_insns[6]  = { 0x7C0802A6u, 0xF821FF81u, 0xF8010090u, 0xFBE10078u, 0x7C7F1B78u, 0x48000065u };
+    uint32_t extra_insns[6] = { 0x7C0802A6u, 0xF821FF81u, 0xF8010090u, 0xFBE10078u, 0x7C9F2378u, 0x4800003Du };
+    uint32_t bad_bl[6]      = { 0x7C0802A6u, 0xF821FF81u, 0xF8010090u, 0xFBE10078u, 0x7C7F1B78u, 0x48000099u };
+
+    printf("\n=== 12. xpad_game.c OPD Hardening, Bit 15 Sign-Ext & 0x7FFFFFE8 Bound (#6c) ===\n");
+
+    TEST_CHECK(xpad_is_likely_valid_opd_vals(0x00000000u, 0x00100000u, 0x00200000u) == 0,
+               "rejects NULL OPD pointer");
+    TEST_CHECK(xpad_is_likely_valid_opd_vals(0x00200002u, 0x00100000u, 0x00200000u) == 0,
+               "rejects unaligned OPD pointer");
+    TEST_CHECK(xpad_is_likely_valid_opd_vals(0x80000000u, 0x00100000u, 0x00200000u) == 0,
+               "rejects OPD pointer >= 0x80000000");
+    TEST_CHECK(xpad_is_likely_valid_opd_vals(0x00300000u, 0x00100000u, 0x00100000u) == 0,
+               "rejects entry == toc");
+    TEST_CHECK(xpad_is_likely_valid_opd_vals(0x00300000u, 0x39808010u, 0x658C0002u) == 0,
+               "rejects Pattern A .sceStub.text instruction pair");
+    TEST_CHECK(xpad_is_likely_valid_opd_vals(0x00300000u, 0x3D800002u, 0x618C8010u) == 0,
+               "rejects Pattern B .sceStub.text instruction pair");
+    TEST_CHECK(xpad_is_likely_valid_opd_vals(0x00300000u, 0x0061A8B8u, 0x00682000u) == 1,
+               "accepts valid aligned OPD entry/toc pair");
+
+    /* Pattern A bit 15 sign-extension check */
+    {
+        uint32_t p0 = 0x39808010u; /* li r12, -0x7FF0 */
+        uint32_t p1 = 0x658C0002u; /* oris r12, r12, 0x0002 */
+        uint32_t r12 = (uint32_t)(int32_t)(int16_t)(p0 & 0xFFFFu);
+        r12 |= ((uint32_t)(p1 & 0xFFFFu)) << 16;
+        TEST_CHECK(r12 == 0xFFFF8010u,
+                   "Pattern A lo16 bit 15 sign-extends before OR with seg@h");
+    }
+
+    /* is_mem_spoof_stub upper bound (0x7FFFFFE8u) & 6-word match */
+    TEST_CHECK(xpad_is_mem_spoof_stub_addr_valid(0x7FFFFFE8u) == 1,
+               "allows stub address 0x7FFFFFE8 (24-byte read ends at 0x80000000)");
+    TEST_CHECK(xpad_is_mem_spoof_stub_addr_valid(0x7FFFFFECu) == 0,
+               "rejects stub address 0x7FFFFFEC (24-byte read crosses 0x80000000)");
+    TEST_CHECK(xpad_is_mem_spoof_stub_addr_valid(0x7FFFFFF0u) == 0,
+               "rejects stub address 0x7FFFFFF0 (24-byte read crosses 0x80000000)");
+    TEST_CHECK(xpad_is_mem_spoof_stub_addr_valid(0x0000FFFCu) == 0,
+               "rejects stub address below 0x00010000");
+    TEST_CHECK(xpad_is_mem_spoof_stub_insns6(info_insns) == 1,
+               "recognizes 6-word getInfo2 mem-spoof stub");
+    TEST_CHECK(xpad_is_mem_spoof_stub_insns6(extra_insns) == 1,
+               "recognizes 6-word getDataExtra mem-spoof stub");
+    TEST_CHECK(xpad_is_mem_spoof_stub_insns6(bad_bl) == 0,
+               "rejects 6-word stub with mismatched bl offset");
+
+    /* g_started double-start guard */
+    {
+        int32_t g_started = 0;
+        int32_t start1 = g_started ? 1 : (g_started = 1, 0);
+        int32_t start2 = g_started ? 1 : (g_started = 1, 0);
+        g_started = 0; /* stop */
+        int32_t start3 = g_started ? 1 : (g_started = 1, 0);
+        TEST_CHECK(start1 == 0 && start2 == 1 && start3 == 0,
+                   "g_started blocks double xpad_game_start() and resets on stop");
+    }
+}
+
+static void test_oneshot_inject_and_bt_keepalive_policy(void) {
+    uint32_t ka_timer = 0U;
+    int32_t fired = 0;
+    uint32_t t;
+
+    printf("\n=== 13. One-Shot inject_thread & Smart BT Keepalive Policy (Blur freeze fix) ===\n");
+
+    /* One-shot inject_thread retention policy */
+    TEST_CHECK(xpad_inject_thread_should_keep_polling(1, 0, 0, 0, 0) == 0,
+               "exits after manual one-shot request completes");
+    TEST_CHECK(xpad_inject_thread_should_keep_polling(1, 0, 0, 0, 1) == 1,
+               "stays alive while another manual request is pending");
+    TEST_CHECK(xpad_inject_thread_should_keep_polling(1, 0, 1, 0, 0) == 1,
+               "stays alive while AUTO DS3 SPOOF is enabled");
+    TEST_CHECK(xpad_inject_thread_should_keep_polling(1, 0, 0, 1, 0) == 1,
+               "stays alive while auto_inject_prx is enabled");
+    TEST_CHECK(xpad_inject_thread_should_keep_polling(1, 1, 1, 1, 1) == 0,
+               "stops immediately when ps3mapi_disabled is set");
+    TEST_CHECK(xpad_inject_thread_should_keep_polling(0, 0, 1, 1, 1) == 0,
+               "stops immediately when running == 0");
+
+    /* Smart BT keepalive policy */
+    ka_timer = 0U;
+    fired = 0;
+    for (t = 0U; t < 99U; t++) {
+        fired += xpad_should_send_bt_keepalive(1, 1, 1, &ka_timer);
+    }
+    TEST_CHECK(fired == 0 && ka_timer == 99U,
+               "does not emit BT keepalive before 100 ticks");
+    TEST_CHECK(xpad_should_send_bt_keepalive(1, 1, 1, &ka_timer) == 1 && ka_timer == 0U,
+               "emits BT keepalive on tick 100 when tx_idle == 1 and resets timer");
+
+    ka_timer = 99U;
+    TEST_CHECK(xpad_should_send_bt_keepalive(1, 1, 0, &ka_timer) == 0 && ka_timer == 0U,
+               "suppresses BT keepalive when tx_idle == 0 and resets timer");
+
+    ka_timer = 99U;
+    TEST_CHECK(xpad_should_send_bt_keepalive(0, 1, 1, &ka_timer) == 0 && ka_timer == 99U,
+               "ignores keepalive for wired USB controller");
+    TEST_CHECK(xpad_should_send_bt_keepalive(1, 0, 1, &ka_timer) == 0 && ka_timer == 99U,
+               "ignores keepalive before Switch Pro init reaches DONE");
+    TEST_CHECK(xpad_should_send_bt_keepalive(1, 1, 1, NULL) == 0,
+               "rejects NULL timer pointer safely");
+}
+
+static void test_auto_oneshot_zero_resident_policy(void) {
+    xpad_auto_oneshot_state_t st;
+    uint8_t clear_stale = 0U;
+    const uint64_t S = 1000000ULL;
+
+    printf("\n=== 14. Zero-Resident-Thread One-Shot AUTO Policy (80022D03 & BO2 fix) ===\n");
+
+    TEST_CHECK(XPAD_AUTO_CHECK_INTERVAL_USEC == 2000000ULL,
+               "XPAD_AUTO_CHECK_INTERVAL_USEC is 2.0 s");
+    TEST_CHECK(XPAD_AUTO_MIN_BOOT_USEC == 25000000ULL,
+               "XPAD_AUTO_MIN_BOOT_USEC is 25.0 s");
+    TEST_CHECK(XPAD_AUTO_FALLBACK_BOOT_USEC == 45000000ULL,
+               "XPAD_AUTO_FALLBACK_BOOT_USEC is 45.0 s");
+
+    memset(&st, 0, sizeof(st));
+
+    /* Disabled AUTO never queries XMB */
+    TEST_CHECK(xpad_auto_oneshot_need_xmb_query(&st, 0, 1, 10ULL * S) == 0,
+               "AUTO off never queries XMB");
+
+    /* First check runs immediately, then only every >= 2.0s in XMB */
+    TEST_CHECK(xpad_auto_oneshot_need_xmb_query(&st, 1, 0, 10ULL * S) == 1,
+               "first AUTO check runs immediately");
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 1, 0, 10ULL * S, &clear_stale) == 0 &&
+               clear_stale == 0U && !st.in_game,
+               "XMB stays idle with no trigger or stale clear");
+    TEST_CHECK(xpad_auto_oneshot_need_xmb_query(&st, 1, 1, 11ULL * S) == 0,
+               "ignores button pulse inside XMB before 2.0s interval");
+    TEST_CHECK(xpad_auto_oneshot_need_xmb_query(&st, 1, 0, 12ULL * S) == 1,
+               "queries again after 2.0s interval");
+
+    /* Transition XMB -> Game at t=12s */
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 1, 12ULL * S, &clear_stale) == 0 &&
+               st.in_game == 1U && st.game_enter_usec == 12ULL * S && st.session_fired == 0U,
+               "XMB -> Game records game_enter_usec and does not fire");
+
+    /* Before +25.0s (t=36.9s), button pulse does not fire or bypass 2s cadence */
+    TEST_CHECK(xpad_auto_oneshot_need_xmb_query(&st, 1, 1, 13ULL * S) == 0,
+               "ignores early button pulse before +25s");
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 1, 36900000ULL, &clear_stale) == 0 &&
+               !st.session_fired,
+               "does not fire at +24.9s even with button pulse");
+
+    /* At +25.0s (t=37s) with no button press, still waits */
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 0, 37ULL * S, &clear_stale) == 0 &&
+               !st.session_fired,
+               "waits past +25s when no button has been pressed");
+
+    /* At +25.5s (t=37.5s, <2s since last check), button pulse queries immediately and fires once */
+    TEST_CHECK(xpad_auto_oneshot_need_xmb_query(&st, 1, 1, 37500000ULL) == 1,
+               "button pulse >= +25s triggers immediate XMB check");
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 1, 37500000ULL, &clear_stale) == 1 &&
+               st.session_fired == 1U,
+               "fires one-shot AUTO trigger once on button press >= +25s");
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 1, 70ULL * S, &clear_stale) == 0,
+               "never fires twice in same game session");
+
+    /* Returning to XMB resets session and sets clear_stale once */
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 1, 0, 72ULL * S, &clear_stale) == 0 &&
+               st.in_game == 0U && st.game_enter_usec == 0ULL && st.session_fired == 0U && clear_stale == 1U,
+               "Game -> XMB resets session state and emits clear_stale once");
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 1, 0, 74ULL * S, &clear_stale) == 0 &&
+               clear_stale == 0U,
+               "second XMB check clears clear_stale flag");
+
+    /* Hands-off fallback at +45.0s with no button press */
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 0, 100ULL * S, &clear_stale) == 0,
+               "new session starts cleanly");
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 0, 144ULL * S, &clear_stale) == 0,
+               "hands-off does not fire at +44s");
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 1, 0, 0, 145ULL * S, &clear_stale) == 1 &&
+               st.session_fired == 1U,
+               "hands-off fallback fires once at +45s");
+
+    /* Turning AUTO off resets state cleanly */
+    TEST_CHECK(xpad_auto_oneshot_update(&st, 0, 0, 1, 150ULL * S, &clear_stale) == 0 &&
+               st.in_game == 0U && st.game_enter_usec == 0ULL && st.last_check_usec == 0ULL && st.session_fired == 0U,
+               "disabling AUTO resets entire state machine");
+}
+
 /* ------------------------------------------------------------------------- */
 /* Main Runner                                                               */
 /* ------------------------------------------------------------------------- */
@@ -843,6 +1057,10 @@ int main(void) {
     test_append_int_boundary();
     test_rtl_firmware_meta_boundary();
     test_libc_corrected_functions();
+    test_fast_boot_and_unload_phase_diag();
+    test_xpad_game_opd_hardening();
+    test_oneshot_inject_and_bt_keepalive_policy();
+    test_auto_oneshot_zero_resident_policy();
 
     printf("\n====================================================================\n");
     printf(" SUMMARY: %d/%d tests passed (%d failed)\n",

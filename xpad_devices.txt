@@ -9,8 +9,12 @@
 # Format: VID, PID, NAME, XTYPE   ('#' starts a comment anywhere)
 # Values are separated by commas; extra spaces around them are fine.
 # A maximum of 24 custom controllers may be registered in addition to the
-# built-in ones. Duplicates of built-in devices are skipped silently, so it
-# is safe to list a pad that turns out to be supported already.
+# built-in ones. Built-in registrations are capped at 16 slots (leaving ~6+
+# cellUsbd LDD slots free for other plugins). Duplicates whose XTYPE matches an
+# active built-in entry are skipped silently; listing a built-in VID/PID with a
+# DIFFERENT XTYPE overrides the built-in driver (registered only once under
+# your chosen XTYPE). Controllers outside the top 16 built-in budget can also
+# be enabled explicitly here.
 #
 # XTYPE rules:
 #  - XTYPE_XBOX360   Wired XInput pads AND 2.4GHz USB dongles (8BitDo,
@@ -34,3 +38,14 @@
 # VID, PID, NAME, XTYPE
 #0x2dc8, 0x310c, My 8BitDo pad, XTYPE_XBOX360
 #0x3537, 0x1010, My GameSir pad, XTYPE_XBOX360
+#
+# 8BitDo Pro 3 / Ultimate 2 overrides (XInput vs Switch mode):
+# By default 2DC8:310B is built in as XTYPE_XBOX360 (XInput). If your dongle or
+# pad runs in Switch mode (Nintendo HID), uncomment the override line below.
+#0x2dc8, 0x310b, 8BitDo Pro 3 (Switch mode), XTYPE_SWITCH_PRO
+#
+# 2DC8:3109 was removed from the built-in table to protect the cellUsbd LDD
+# budget and prevent dead non-XInput attach. Uncomment the matching line if you
+# explicitly need it:
+#0x2dc8, 0x3109, 8BitDo Pro 3 (Switch mode), XTYPE_SWITCH_PRO
+#0x2dc8, 0x3109, 8BitDo Ultimate Wireless (XInput), XTYPE_XBOX360

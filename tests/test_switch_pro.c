@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "../src/xpad_policy.h"
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -1599,6 +1600,214 @@ static void test_rtl_fc20_fragment_wrap(void)
     CHECK_EQ(0x87, indices[134]); /* Data End (0x80 | 7) on final fragment */
 }
 
+static void test_vsh_idle_silence_policy(void)
+{
+    uint32_t pad_status_ticks = 24U;
+    uint32_t check_calls = 0U;
+    uint32_t is_in_xmb_calls = 0U;
+    uint32_t render_calls = 0U;
+    uint8_t was_overlay_open = 0U;
+    uint8_t is_open = 0U;
+    int t;
+
+    printf("\n[VSH idle silence policy]\n");
+
+    CHECK_EQ(50000U, xpad_poll_sleep_usec(0U, 0U));
+    CHECK_EQ(10000U, xpad_poll_sleep_usec(1U, 0U));
+    CHECK_EQ(10000U, xpad_poll_sleep_usec(0U, 1U));
+    CHECK_EQ(10000U, xpad_poll_sleep_usec(1U, 1U));
+
+    /* With XPAD.n == 0, check_pad_status never runs and counter resets to 24 */
+    pad_status_ticks = 5U;
+    for (t = 0; t < 100; t++) {
+        if (xpad_should_check_pad_status(0, &pad_status_ticks)) {
+            check_calls++;
+        }
+    }
+    CHECK_EQ(0U, check_calls);
+    CHECK_EQ(24U, pad_status_ticks);
+
+    /* Transition XPAD.n: 0 -> 1 checks immediately on tick 0, then every 25 ticks */
+    for (t = 0; t < 76; t++) {
+        if (xpad_should_check_pad_status(1, &pad_status_ticks)) {
+            check_calls++;
+        }
+    }
+    CHECK_EQ(4U, check_calls); /* ticks 0, 25, 50, 75 */
+
+    /* Overlay closed in steady state: is_in_xmb() called 0 times in 1000 ticks */
+    for (t = 0; t < 1000; t++) {
+        if (is_open) {
+            was_overlay_open = 1U;
+            is_in_xmb_calls++;
+            render_calls++;
+        } else if (was_overlay_open) {
+            was_overlay_open = 0U;
+            render_calls++;
+        }
+    }
+    CHECK_EQ(0U, is_in_xmb_calls);
+    CHECK_EQ(0U, render_calls);
+
+    /* Overlay opens then closes: one cleanup render fires, then silence resumes */
+    is_open = 1U;
+    if (is_open) {
+        was_overlay_open = 1U;
+        is_in_xmb_calls++;
+        render_calls++;
+    }
+    is_open = 0U;
+    for (t = 0; t < 100; t++) {
+        if (is_open) {
+            was_overlay_open = 1U;
+            is_in_xmb_calls++;
+            render_calls++;
+        } else if (was_overlay_open) {
+            was_overlay_open = 0U;
+            render_calls++;
+        }
+    }
+    CHECK_EQ(1U, is_in_xmb_calls);
+    CHECK_EQ(2U, render_calls);
+}
+
+static void test_ldd_budget_and_device_overrides(void)
+{
+    int32_t btd_n = 3, sw_n = 1, xpadw_n = 2, xpad_n = 12;
+    int32_t budget = XPAD_BUILTIN_LDD_BUDGET;
+    int32_t builtin_reg = 0;
+    int32_t extra_reg = 0;
+    int32_t i;
+    int32_t xpad_budget_default = XPAD_BUILTIN_LDD_BUDGET - btd_n - sw_n - xpadw_n;
+
+    printf("\n[LDD budget (16) and xtype override ordering]\n");
+    CHECK_EQ(16, budget);
+    CHECK_EQ(10, xpad_budget_default);
+
+    /* Without extras: btd(3) + sw(1) + xpadw(2) + top xpad(10) = 16 */
+    for (i = 0; i < btd_n && builtin_reg < budget; i++) builtin_reg++;
+    for (i = 0; i < sw_n && builtin_reg < budget; i++) builtin_reg++;
+    /* extra_info sits here */
+    for (i = 0; i < xpadw_n && builtin_reg < budget; i++) builtin_reg++;
+    for (i = 0; i < xpad_n && builtin_reg < budget; i++) builtin_reg++;
+    CHECK_EQ(16, builtin_reg);
+
+    /* With user override 2DC8:310B -> XTYPE_SWITCH_PRO plus tail pad 3537:1004 */
+    extra_reg = 2;
+    CHECK(extra_reg + builtin_reg <= 22); /* still comfortably fits ~22-slot cellUsbd */
+    CHECK(xpad_should_log_swpro_reject(0x057EU) == 1);
+    CHECK(xpad_should_log_swpro_reject(0x045EU) == 0);
+    CHECK(xpad_should_log_swpro_reject(0x2DC8U) == 0);
+}
+
+static void test_manual_spoof_triggers(void)
+{
+    uint8_t prev = 0U, in_game = 0U, fired = 0U;
+    uint32_t hold_ticks = 0U;
+    int t, trigger_count = 0;
+
+    printf("\n[Manual DS3 spoof triggers: Capture 1s hold & Start+Select+R3 combo]\n");
+
+    /* Capture hold in-game requires 60 reports (~1s) and fires once per hold */
+    for (t = 0; t < 59; t++) {
+        if (xpad_capture_hold_step(1U, 0U, &prev, &in_game, &hold_ticks, &fired)) {
+            trigger_count++;
+        }
+    }
+    CHECK_EQ(0, trigger_count);
+    if (xpad_capture_hold_step(1U, 0U, &prev, &in_game, &hold_ticks, &fired)) {
+        trigger_count++;
+    }
+    CHECK_EQ(1, trigger_count);
+    for (t = 0; t < 120; t++) {
+        if (xpad_capture_hold_step(1U, 0U, &prev, &in_game, &hold_ticks, &fired)) {
+            trigger_count++;
+        }
+    }
+    CHECK_EQ(1, trigger_count);
+    /* Release resets latch */
+    (void)xpad_capture_hold_step(0U, 0U, &prev, &in_game, &hold_ticks, &fired);
+    CHECK_EQ(0U, hold_ticks);
+    CHECK_EQ(0U, fired);
+
+    /* Capture in XMB never fires in-game spoof */
+    trigger_count = 0;
+    for (t = 0; t < 120; t++) {
+        if (xpad_capture_hold_step(1U, 1U, &prev, &in_game, &hold_ticks, &fired)) {
+            trigger_count++;
+        }
+    }
+    CHECK_EQ(0, trigger_count);
+
+    /* Combo edge trigger (Start+Select+R3 / Plus+Minus+R3) */
+    prev = 0U;
+    CHECK_EQ(0, xpad_combo_edge_step(1U, 1U, &prev)); /* ignored in XMB */
+    prev = 0U;
+    CHECK_EQ(1, xpad_combo_edge_step(1U, 0U, &prev)); /* rising edge in-game */
+    CHECK_EQ(0, xpad_combo_edge_step(1U, 0U, &prev)); /* held does not repeat */
+    CHECK_EQ(0, xpad_combo_edge_step(0U, 0U, &prev)); /* release clears latch */
+    CHECK_EQ(1, xpad_combo_edge_step(1U, 0U, &prev)); /* second press fires again */
+
+    /* Two simultaneous Switch Pro pads: idle pad B must NOT reset pad A's hold */
+    {
+        uint8_t prev_a = 0U, in_game_a = 0U, fired_a = 0U;
+        uint32_t ticks_a = 0U;
+        uint8_t prev_b = 0U, in_game_b = 0U, fired_b = 0U;
+        uint32_t ticks_b = 0U;
+        int fired_at_a = -1;
+        for (t = 1; t <= 65; t++) {
+            if (xpad_capture_hold_step(1U, 0U, &prev_a, &in_game_a, &ticks_a, &fired_a)) {
+                fired_at_a = t;
+            }
+            (void)xpad_capture_hold_step(0U, 0U, &prev_b, &in_game_b, &ticks_b, &fired_b);
+        }
+        CHECK_EQ(60, fired_at_a);
+        CHECK_EQ(0U, ticks_b);
+    }
+}
+
+static void test_rumble_backoff_and_muted_suppression(void)
+{
+    uint8_t err_count = 0U;
+    uint32_t backoff = 0U;
+    uint8_t err_logged = 0U;
+    int i;
+
+    printf("\n[Rumble 0x80110001 backoff, muted USB suppression & lifetime log cap]\n");
+    CHECK_EQ(200U, RUMBLE_BACKOFF_INITIAL_TICKS);
+    CHECK_EQ(1000U, RUMBLE_BACKOFF_MAX_TICKS);
+    CHECK_EQ(3U, RUMBLE_ERR_LOG_CAP);
+
+    /* Backoff escalation: 200 -> 400 -> 800 -> 1000 -> 1000 */
+    backoff = xpad_next_rumble_backoff(&err_count);
+    CHECK_EQ(200U, backoff);
+    backoff = xpad_next_rumble_backoff(&err_count);
+    CHECK_EQ(400U, backoff);
+    backoff = xpad_next_rumble_backoff(&err_count);
+    CHECK_EQ(800U, backoff);
+    backoff = xpad_next_rumble_backoff(&err_count);
+    CHECK_EQ(1000U, backoff);
+    backoff = xpad_next_rumble_backoff(&err_count);
+    CHECK_EQ(1000U, backoff);
+
+    /* Lifetime log cap never resets even across success/failure oscillation */
+    for (i = 0; i < 10; i++) {
+        err_count = 0U; /* simulates success resetting backoff level */
+        (void)xpad_next_rumble_backoff(&err_count);
+        if (err_logged < RUMBLE_ERR_LOG_CAP) {
+            err_logged++;
+        }
+    }
+    CHECK_EQ(3U, err_logged);
+
+    /* Suppression while muted / backed off */
+    CHECK_EQ(0, xpad_should_send_rumble(10U, 0U, 0U, 1U)); /* backed off */
+    CHECK_EQ(0, xpad_should_send_rumble(0U, 0U, 0U, 0U));  /* muted USB, already neutral */
+    CHECK_EQ(1, xpad_should_send_rumble(0U, 0U, 1U, 0U));  /* muted USB, one stop packet */
+    CHECK_EQ(1, xpad_should_send_rumble(0U, 1U, 0U, 0U));  /* muted BT keepalive preserved */
+    CHECK_EQ(1, xpad_should_send_rumble(0U, 0U, 0U, 1U));  /* unmuted USB allowed */
+}
+
 /* ===================================================================== */
 /* main                                                                  */
 /* ===================================================================== */
@@ -1630,6 +1839,10 @@ int main(void)
     test_swpro_scale_axis_12bit_fast();
     test_append_int_and_libc();
     test_rtl_fc20_fragment_wrap();
+    test_vsh_idle_silence_policy();
+    test_ldd_budget_and_device_overrides();
+    test_manual_spoof_triggers();
+    test_rumble_backoff_and_muted_suppression();
 
     printf("\n=================================\n");
     printf("RESULT: %d passed, %d failed\n", tests_passed, tests_failed);

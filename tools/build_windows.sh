@@ -9,8 +9,9 @@
 # directory, after `make` has produced the .prx files.
 #
 # Usage:
-#   tools/build_windows.sh          # build + sign both plugins
-#   tools/build_windows.sh clean    # remove all build products
+#   tools/build_windows.sh              # dev build + sign (includes build timestamp)
+#   RELEASE=1 tools/build_windows.sh    # release build + sign (omits build timestamp)
+#   tools/build_windows.sh clean        # remove all build products
 
 set -e
 
@@ -35,6 +36,8 @@ if [ -z "$MAKE_BIN" ]; then
 fi
 
 export CELL_SDK
+export SCETOOL_DATA=${SCETOOL_DATA:-"$SCETOOL_DIR/data"}
+export PS3=${PS3:-"$SCETOOL_DATA"}
 export PATH="/c/usr/local/cell/host-win32/ppu/bin:/c/usr/local/cell/host-win32/bin:$SCETOOL_DIR:$PATH"
 
 echo "CELL_SDK = $CELL_SDK"
@@ -50,8 +53,9 @@ if [ "${1:-}" = "clean" ]; then
     exit 0
 fi
 
-# --- build (compile + link + strip) ----------------------------------------
-# scetool will fail inside make; that failure is expected and handled below.
+# --- build (compile + link + strip + sign) ---------------------------------
+# SCETOOL_DATA and PS3 are exported above so make runs ppu-lv2-prx-strip and
+# signs cleanly; the explicit signing step below applies the chosen policy.
 sign_and_report() {
     dir=$1; base=$2
     echo
@@ -71,21 +75,33 @@ sign_and_report() {
 
 for d in src game; do
     echo "=== building $d ==="
-    ( cd "$ROOT/$d" && "$MAKE_BIN" all 2>&1 | grep -vE "Could not load|keyset for SELF|Data not encrypted" ) || true
+    rm -f "$ROOT/$d"/*.prx "$ROOT/$d"/*.sprx
+    set +e
+    ( cd "$ROOT/$d" && "$MAKE_BIN" RELEASE="${RELEASE:-0}" all ) 2>&1 | grep -vE "Could not load|keyset for SELF|Data not encrypted"
+    make_rc=${PIPESTATUS[0]}
+    set -e
+    if [ "$make_rc" -ne 0 ]; then
+        echo "ERROR: build failed in $d (make exit code $make_rc)" >&2
+        exit "$make_rc"
+    fi
 done
 
 echo
 echo "=== signing ==="
 sign_and_report "$ROOT/src"  xpad
 
-echo
-echo "--- fake-signing xpad_game.sprx (make_fself) ---"
-make_fself "$ROOT/game/xpad_game.prx" "$ROOT/game/xpad_game.sprx"
-if [ -f "$ROOT/game/xpad_game.sprx" ]; then
-    echo "    OK: xpad_game.sprx ($(wc -c < "$ROOT/game/xpad_game.sprx") bytes)"
+if [ "${SIGN_GAME_SCETOOL:-0}" = "1" ]; then
+    sign_and_report "$ROOT/game" xpad_game
 else
-    echo "    FAILED to produce xpad_game.sprx" >&2
-    exit 1
+    echo
+    echo "--- fake-signing xpad_game.sprx (make_fself; set SIGN_GAME_SCETOOL=1 for scetool) ---"
+    make_fself "$ROOT/game/xpad_game.prx" "$ROOT/game/xpad_game.sprx"
+    if [ -f "$ROOT/game/xpad_game.sprx" ]; then
+        echo "    OK: xpad_game.sprx ($(wc -c < "$ROOT/game/xpad_game.sprx") bytes)"
+    else
+        echo "    FAILED to produce xpad_game.sprx" >&2
+        exit 1
+    fi
 fi
 
 echo

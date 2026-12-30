@@ -180,8 +180,11 @@ static void test_menu_actions(void) {
   press_nav(UI_NAV_CONFIRM);
   ASSERT_TRUE(g_recal_cb_calls == 1, "on_recalibrate_gyro fired");
 
-  /* Item 7: Close */
+  /* Item 7: Close (AUTO DS3 Spoof removed; manual-only) */
+  ASSERT_TRUE(UI_ITEM_RECAL_GYRO == UI_ITEM_CLOSE - 1, "UI_ITEM_RECAL_GYRO sits right before UI_ITEM_CLOSE");
+  ASSERT_TRUE(UI_ITEM_CLOSE == UI_ITEM_COUNT - 1, "UI_ITEM_CLOSE remains the last menu entry");
   press_nav(UI_NAV_DOWN);
+  ASSERT_TRUE(xmb_ui_get_selected() == UI_ITEM_CLOSE, "Selection moved to UI_ITEM_CLOSE");
   press_nav(UI_NAV_CONFIRM);
   ASSERT_TRUE(xmb_ui_is_open() == 0, "Close item closes overlay");
 }
@@ -219,6 +222,11 @@ static void test_purple_terminal_render(void) {
   xmb_ui_render_to_buffer(NULL, w, h, pitch);
   xmb_ui_render_to_buffer(fb, 100, 100, 100 * 4);
   ASSERT_TRUE(1, "Null/undersized framebuffer calls handled safely");
+
+  /* Compact 320x240 render with all 9 items must fit safely */
+  memset(fb, 0, 320U * 240U * sizeof(uint32_t));
+  xmb_ui_render_to_buffer(fb, 320, 240, 320 * 4);
+  ASSERT_TRUE(fb[120U * 320U + 160U] != 0U, "Compact 320x240 render draws center pixels for 9 items");
 
   free(fb);
 }

@@ -17,6 +17,9 @@ PPU_PRX_EXPORTPICKUP = ppu-lv2-prx-exportpickup
 PPU_PRX_STRIP = ppu-lv2-prx-strip
 
 PPU_PRX_FLAGS = -mprx -mno-sn-ld -Os -ffunction-sections -fdata-sections -fno-builtin-printf -nodefaultlibs -std=gnu99 -Wno-shadow -Wno-unused-parameter
+ifeq ($(RELEASE),1)
+PPU_PRX_FLAGS += -DXPAD_RELEASE_BUILD
+endif
 PPU_CFLAGS = $(PPU_PRX_FLAGS)
 PPU_CXXFLAGS += $(PPU_PRX_FLAGS)
 PPU_LDFLAGS += $(PPU_PRX_FLAGS)
@@ -37,8 +40,8 @@ all:
 	$(MAKE) $(PPU_OBJS_DEPENDS)
 	$(PPU_PRX_STRIP) $(PPU_PRX_STRIPFLAGS) $(PPU_PRX_TARGET)
 	scetool -0 SELF -1 TRUE -s FALSE -2 0A -3 1070000052000001 -4 01000002 -5 APP -6 0003004000000000 -A 0001000000000000 -e $(PPU_PRX_TARGET) $(PPU_SPRX_TARGET)
-	@scetool -i $(PPU_SPRX_TARGET) | grep -q "Encrypted.*YES" || (echo "ERROR: $(PPU_SPRX_TARGET) is not encrypted/signed!" >&2; rm -f $(PPU_SPRX_TARGET); exit 1)
+	@scetool -i $(PPU_SPRX_TARGET) | grep -q "Signature status: OK" || (echo "ERROR: $(PPU_SPRX_TARGET) is not encrypted/signed!" >&2; rm -f $(PPU_SPRX_TARGET); exit 1)
 
-main.o: ControlStruct.h xpad_rumble.h bt_dongle.h xmb_ui.h
+main.o: ControlStruct.h xpad_rumble.h bt_dongle.h xmb_ui.h xpad_policy.h
 
 include $(CELL_MK_DIR)/sdk.target.mk

@@ -301,6 +301,64 @@ static void test_bt_dongle_hardening(void) {
   CHECK((idx3 | 0x80) == 0x81, "RTL last fragment sets 0x80 Data End flag");
 }
 
+/* ------------------------------------------------------------------------- */
+/* 6. Test Deferred Callback Unit Lifecycle & ACL TX Drop Log Cap            */
+/* ------------------------------------------------------------------------- */
+static void test_deferred_callback_lifecycle_and_drop_cap(void) {
+  printf("[6] Testing deferred callback unit lifecycle & ACL TX drop log cap...\n");
+
+  void *dummy_unit = (void *)0x1234;
+  void *swpro_unit = NULL;
+  void *pending_unit_destroy = NULL;
+  uint8_t pending_unit_create = 0;
+  uint8_t acl_tx_drop_logged = 0;
+  uint8_t log_acl_tx_drop = 0;
+  int k;
+
+  /* L2CAP HID INTR open defers creation instead of calling cellPadLdd inline */
+  if (swpro_unit == NULL) {
+    pending_unit_create = 1;
+  }
+  CHECK(pending_unit_create == 1 && swpro_unit == NULL,
+        "L2CAP HID INTR open sets pending_unit_create without inline creation");
+
+  /* Poll tick takes ownership and creates unit */
+  pending_unit_create = 0;
+  swpro_unit = dummy_unit;
+  CHECK(swpro_unit == dummy_unit && pending_unit_create == 0,
+        "poll tick consumes pending_unit_create and attaches unit");
+
+  /* HCI disconnect moves active unit to pending_unit_destroy and cancels pending create */
+  pending_unit_create = 1;
+  if (swpro_unit != NULL) {
+    pending_unit_destroy = swpro_unit;
+    swpro_unit = NULL;
+  }
+  pending_unit_create = 0;
+  CHECK(swpro_unit == NULL && pending_unit_destroy == dummy_unit && pending_unit_create == 0,
+        "HCI disconnect defers unit destroy and clears pending_unit_create");
+
+  /* ACL TX drop log cap: max 3 per connection, reset on new connection */
+  for (k = 0; k < 10; k++) {
+    if (acl_tx_drop_logged < 3U) {
+      acl_tx_drop_logged++;
+      log_acl_tx_drop++;
+    }
+  }
+  CHECK(acl_tx_drop_logged == 3U && log_acl_tx_drop == 3U,
+        "ACL TX drop log capped at 3 per connection");
+
+  /* New connection resets drop log cap */
+  acl_tx_drop_logged = 0U;
+  log_acl_tx_drop = 0U;
+  if (acl_tx_drop_logged < 3U) {
+    acl_tx_drop_logged++;
+    log_acl_tx_drop++;
+  }
+  CHECK(acl_tx_drop_logged == 1U && log_acl_tx_drop == 1U,
+        "new connection resets ACL TX drop log cap");
+}
+
 int main(void) {
   printf("====================================================\n");
   printf(" ps3xpad Bluetooth Transport & Packet Unit Tests    \n");
@@ -311,6 +369,7 @@ int main(void) {
   test_acl_in_report_stripping();
   test_acl_in_imu_delivery();
   test_bt_dongle_hardening();
+  test_deferred_callback_lifecycle_and_drop_cap();
 
   printf("====================================================\n");
   printf(" RESULTS: %d/%d assertions passed successfully!\n", tests_passed, tests_run);

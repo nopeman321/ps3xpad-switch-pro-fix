@@ -106,6 +106,8 @@ typedef struct {
 
   /* Attached virtual pad unit */
   void *swpro_unit;
+  void *pending_unit_destroy;
+  uint8_t pending_unit_create;
 
   volatile uint8_t closing;
   volatile uint8_t paused;
@@ -113,6 +115,29 @@ typedef struct {
   volatile uint8_t rtl_init_pending;
   volatile uint8_t mac_save_pending;
   uint8_t l2cap_fail_count;
+
+  /* Deferred logging flags/fields (flushed outside callbacks and locks in btd_poll_tick) */
+  uint8_t log_rtl_rom;
+  uint8_t log_dongle_bdaddr;
+  uint8_t log_ready;
+  uint8_t log_acl_conn;
+  uint8_t log_hid_open;
+  uint8_t log_disconn;
+  uint8_t last_disconn_reason;
+  uint8_t log_first_rpt;
+  uint8_t first_rpt_logged;
+  uint8_t first_rpt_id;
+  int32_t first_rpt_len;
+  uint8_t log_inq_complete;
+  uint8_t log_inq_found;
+  uint8_t inq_bdaddr[6];
+  uint32_t inq_cod;
+  uint8_t log_acl_tx_drop;
+  uint8_t acl_tx_drop_logged;
+  uint8_t log_usb_err;
+  uint8_t usb_err_logged;
+  int32_t last_usb_err_code;
+  uint8_t scan_log_cycles;
 } btd_context_t;
 
 static btd_context_t btd;
@@ -173,15 +198,24 @@ static int32_t btd_enqueue_acl_l2cap_locked(uint16_t dcid, const uint8_t *payloa
 static void btd_kick_acl_tx_locked(void);
 static void btd_acl_tx_clear_locked(void);
 
-static void btd_load_mac(void) {
+static void btd_load_mac_buf(uint8_t out_mac[6], uint8_t *out_from_file) {
   int32_t fd;
   uint64_t nread = 0;
-  memcpy(btd.target_bdaddr, s_default_target_mac, 6);
+  *out_from_file = 0;
+  memcpy(out_mac, s_default_target_mac, 6);
   if (cellFsOpen("/dev_hdd0/plugins/xpad_bt_mac.bin", CELL_FS_O_RDONLY, &fd, NULL, 0) == CELL_FS_SUCCEEDED) {
-    if (cellFsRead(fd, btd.target_bdaddr, 6, &nread) == CELL_FS_SUCCEEDED && nread == 6) {
-      xlog("BTD: Loaded controller MAC from /dev_hdd0/plugins/xpad_bt_mac.bin");
+    if (cellFsRead(fd, out_mac, 6, &nread) == CELL_FS_SUCCEEDED && nread == 6) {
+      *out_from_file = 1;
     }
     cellFsClose(fd);
+  }
+}
+
+static void btd_record_usb_err_locked(int32_t code) {
+  if (btd.usb_err_logged < 3U) {
+    btd.usb_err_logged++;
+    btd.last_usb_err_code = code;
+    btd.log_usb_err = 1;
   }
 }
 
@@ -308,6 +342,13 @@ int32_t btd_attach(int32_t dev_id) {
     return CELL_USBD_ATTACH_FAILED;
   }
 
+  uint8_t loaded_mac[6];
+  uint8_t mac_from_file = 0;
+  btd_load_mac_buf(loaded_mac, &mac_from_file);
+  if (mac_from_file) {
+    xlog("BTD: Loaded controller MAC from /dev_hdd0/plugins/xpad_bt_mac.bin");
+  }
+
   btd_lock();
   if (s_btd_active) {
     btd_unlock();
@@ -326,9 +367,8 @@ int32_t btd_attach(int32_t dev_id) {
   btd.pid = pid;
   btd.acl_handle = 0xFFFF;
   btd.l2cap_ident = 1;
+  memcpy(btd.target_bdaddr, loaded_mac, 6);
   btd_acl_tx_clear_locked();
-
-  btd_load_mac();
 
   /* Open Pipes */
   btd.c_pipe = cellUsbdOpenPipe(dev_id, NULL);
@@ -373,7 +413,9 @@ static void btd_set_config_done(int32_t result, int32_t count, void *arg) {
   (void)arg;
   btd_lock();
   if (result != CELL_OK || btd.closing) {
-    xlog_code("BTD set_configuration callback failed", result);
+    if (result != CELL_OK) {
+      btd_record_usb_err_locked(result);
+    }
     if (s_btd_pending > 0) s_btd_pending--;
     btd_unlock();
     return;
@@ -388,7 +430,7 @@ static void btd_set_config_done(int32_t result, int32_t count, void *arg) {
     if (r != CELL_OK) {
       btd.evt_busy = 0;
       if (s_btd_pending > 0) s_btd_pending--;
-      xlog_code("BTD start interrupt transfer failed", r);
+      btd_record_usb_err_locked(r);
     }
   }
   if (s_btd_pending > 0) s_btd_pending--;
@@ -397,6 +439,7 @@ static void btd_set_config_done(int32_t result, int32_t count, void *arg) {
 
 int32_t btd_detach(int32_t dev_id) {
   void *dead_unit = NULL;
+  void *dead_unit2 = NULL;
 
   btd_lock();
   if (!s_btd_active || (btd.dev_id >= 0 && dev_id != btd.dev_id)) {
@@ -406,17 +449,11 @@ int32_t btd_detach(int32_t dev_id) {
 
   btd.closing = 1;
 
-  if (s_rtl_fd >= 0) {
-    cellFsClose(s_rtl_fd);
-    s_rtl_fd = -1;
-  }
-  s_rtl_fw_rem = 0;
-  s_rtl_frag_total = 0;
-  s_rtl_frag_curr = 0;
-  s_rtl_j = 0;
-
   dead_unit = btd.swpro_unit;
   btd.swpro_unit = NULL;
+  dead_unit2 = btd.pending_unit_destroy;
+  btd.pending_unit_destroy = NULL;
+  btd.pending_unit_create = 0;
 
   btd_acl_tx_clear_locked();
 
@@ -437,6 +474,9 @@ int32_t btd_detach(int32_t dev_id) {
   cellUsbdSetPrivateData(dev_id, NULL);
   btd_unlock();
 
+  if (dead_unit2 != NULL) {
+    btd_destroy_switch_unit(dead_unit2);
+  }
   if (dead_unit != NULL) {
     btd_destroy_switch_unit(dead_unit);
   }
@@ -468,6 +508,15 @@ int32_t btd_detach_all(void) {
     wait_ms += 5;
   }
 
+  if (s_rtl_fd >= 0) {
+    cellFsClose(s_rtl_fd);
+    s_rtl_fd = -1;
+  }
+  s_rtl_fw_rem = 0;
+  s_rtl_frag_total = 0;
+  s_rtl_frag_curr = 0;
+  s_rtl_j = 0;
+
   if (s_btd_mutex_ok) {
     s_btd_mutex_ok = 0;
     sys_mutex_destroy(s_btd_mutex);
@@ -483,7 +532,7 @@ static void btd_cmd_done(int32_t result, int32_t count, void *arg) {
   btd_lock();
   btd.cmd_busy = 0;
   if (result != CELL_OK) {
-    xlog_code("BTD control command transfer error", result);
+    btd_record_usb_err_locked(result);
   }
   btd_process_cmd_queue();
   if (s_btd_pending > 0) s_btd_pending--;
@@ -515,7 +564,7 @@ static int32_t btd_send_cmd_direct(uint16_t opcode, uint8_t param_len, const uin
   if (r != CELL_OK) {
     btd.cmd_busy = 0;
     if (s_btd_pending > 0) s_btd_pending--;
-    xlog_code("BTD submit control transfer failed", r);
+    btd_record_usb_err_locked(r);
     return r;
   }
   return CELL_OK;
@@ -524,7 +573,6 @@ static int32_t btd_send_cmd_direct(uint16_t opcode, uint8_t param_len, const uin
 static void btd_queue_cmd(uint16_t opcode, uint8_t len, const uint8_t *params) {
   uint8_t next = (btd.cmd_q_head + 1) % BTD_CMD_QUEUE_LEN;
   if (next == btd.cmd_q_tail) {
-    xlog("BTD cmd queue full, dropping command");
     return;
   }
   if (len > 24U) {
@@ -551,11 +599,42 @@ static void btd_process_cmd_queue(void) {
 
 #define RTL_FRAG_LEN 252
 
-static void btd_rtl_send_next_chunk(void) {
-  if (s_rtl_fd < 0 || btd.closing) return;
+static void btd_rtl_finish_locked(void) {
+  btd.rtl_fw_loaded = 1;
+  btd.cmd_complete = 1;
+  btd.state = BTD_STATE_READ_BD_ADDR;
+}
 
-  if (btd.cmd_busy) {
+/* Called ONLY from btd_poll_tick() (xpadd_thread) with btd_lock() NOT held. */
+static void btd_rtl_send_next_chunk(void) {
+  uint8_t dl_buf[1 + RTL_FRAG_LEN]; /* 253 bytes */
+  uint64_t nread = 0;
+  uint32_t frag_len;
+  uint8_t index;
+  uint8_t closing;
+  uint8_t busy;
+  int32_t send_r;
+
+  if (s_rtl_fd < 0) return;
+
+  btd_lock();
+  closing = (uint8_t)(btd.closing || !s_btd_active);
+  busy = btd.cmd_busy;
+  if (!closing && busy) {
     btd.cmd_complete = 1;
+  }
+  btd_unlock();
+
+  if (closing) {
+    cellFsClose(s_rtl_fd);
+    s_rtl_fd = -1;
+    s_rtl_fw_rem = 0;
+    s_rtl_frag_total = 0;
+    s_rtl_frag_curr = 0;
+    s_rtl_j = 0;
+    return;
+  }
+  if (busy) {
     return;
   }
 
@@ -564,13 +643,17 @@ static void btd_rtl_send_next_chunk(void) {
     cellFsClose(s_rtl_fd);
     s_rtl_fd = -1;
     xlog("BTD: Realtek firmware patch successfully downloaded to dongle RAM!");
-    btd.rtl_fw_loaded = 1;
-    btd.cmd_complete = 1;
-    btd.state = BTD_STATE_RESET;
+    btd_lock();
+    if (!btd.closing && s_btd_active) {
+      btd.rtl_fw_loaded = 1;
+      btd.cmd_complete = 1;
+      btd.state = BTD_STATE_RESET;
+    }
+    btd_unlock();
     return;
   }
 
-  uint32_t frag_len = RTL_FRAG_LEN;
+  frag_len = RTL_FRAG_LEN;
   if (s_rtl_frag_curr == s_rtl_frag_total - 1U) {
     frag_len = s_rtl_fw_rem;
   }
@@ -579,26 +662,28 @@ static void btd_rtl_send_next_chunk(void) {
     cellFsClose(s_rtl_fd);
     s_rtl_fd = -1;
     s_rtl_fw_rem = 0;
-    btd.rtl_fw_loaded = 1;
-    btd.cmd_complete = 1;
-    btd.state = BTD_STATE_READ_BD_ADDR;
+    btd_lock();
+    if (!btd.closing && s_btd_active) {
+      btd_rtl_finish_locked();
+    }
+    btd_unlock();
     return;
   }
 
-  uint8_t dl_buf[1 + RTL_FRAG_LEN]; /* 253 bytes */
-  uint64_t nread = 0;
   if (cellFsRead(s_rtl_fd, &dl_buf[1], frag_len, &nread) != CELL_FS_SUCCEEDED || nread != frag_len) {
     xlog("BTD: RTL firmware read failed, aborting patch download");
     cellFsClose(s_rtl_fd);
     s_rtl_fd = -1;
     s_rtl_fw_rem = 0;
-    btd.rtl_fw_loaded = 1;
-    btd.cmd_complete = 1;
-    btd.state = BTD_STATE_READ_BD_ADDR;
+    btd_lock();
+    if (!btd.closing && s_btd_active) {
+      btd_rtl_finish_locked();
+    }
+    btd_unlock();
     return;
   }
 
-  uint8_t index = s_rtl_j++;
+  index = s_rtl_j++;
   if (index == 0x7F) {
     s_rtl_j = 1;
   }
@@ -607,13 +692,17 @@ static void btd_rtl_send_next_chunk(void) {
   }
   dl_buf[0] = index;
 
-  if (btd_send_cmd_direct(0xFC20, (uint8_t)(1U + frag_len), dl_buf) != CELL_OK) {
+  btd_lock();
+  send_r = btd_send_cmd_direct(0xFC20, (uint8_t)(1U + frag_len), dl_buf);
+  if (send_r != CELL_OK && !btd.closing && s_btd_active) {
+    btd_rtl_finish_locked();
+  }
+  btd_unlock();
+
+  if (send_r != CELL_OK) {
     cellFsClose(s_rtl_fd);
     s_rtl_fd = -1;
     s_rtl_fw_rem = 0;
-    btd.rtl_fw_loaded = 1;
-    btd.cmd_complete = 1;
-    btd.state = BTD_STATE_READ_BD_ADDR;
     return;
   }
 
@@ -621,16 +710,25 @@ static void btd_rtl_send_next_chunk(void) {
   s_rtl_frag_curr++;
 }
 
+/* Called ONLY from btd_poll_tick() (xpadd_thread) with btd_lock() NOT held. */
 static void btd_rtl_init_firmware(void) {
   uint64_t nread = 0;
   uint64_t pos = 0;
   uint8_t hdr[14];
+  uint16_t rom_ver;
+
+  btd_lock();
+  rom_ver = btd.rtl_rom_ver;
+  btd_unlock();
 
   s_rtl_fd = -1;
   if (cellFsOpen("/dev_hdd0/plugins/rtl8761bu_fw.bin", CELL_FS_O_RDONLY, &s_rtl_fd, NULL, 0) != CELL_FS_SUCCEEDED) {
     xlog("BTD: Realtek firmware /dev_hdd0/plugins/rtl8761bu_fw.bin not found!");
-    btd.rtl_fw_loaded = 1; /* Skip */
-    btd.state = BTD_STATE_READ_BD_ADDR;
+    btd_lock();
+    if (!btd.closing && s_btd_active) {
+      btd_rtl_finish_locked();
+    }
+    btd_unlock();
     return;
   }
 
@@ -638,8 +736,11 @@ static void btd_rtl_init_firmware(void) {
     xlog("BTD: Failed reading RTL firmware header");
     cellFsClose(s_rtl_fd);
     s_rtl_fd = -1;
-    btd.rtl_fw_loaded = 1;
-    btd.state = BTD_STATE_READ_BD_ADDR;
+    btd_lock();
+    if (!btd.closing && s_btd_active) {
+      btd_rtl_finish_locked();
+    }
+    btd_unlock();
     return;
   }
 
@@ -647,8 +748,11 @@ static void btd_rtl_init_firmware(void) {
     xlog("BTD: Invalid Realtek EPATCH signature");
     cellFsClose(s_rtl_fd);
     s_rtl_fd = -1;
-    btd.rtl_fw_loaded = 1;
-    btd.state = BTD_STATE_READ_BD_ADDR;
+    btd_lock();
+    if (!btd.closing && s_btd_active) {
+      btd_rtl_finish_locked();
+    }
+    btd_unlock();
     return;
   }
 
@@ -662,14 +766,17 @@ static void btd_rtl_init_firmware(void) {
     xlog("BTD: Failed reading RTL patch metadata");
     cellFsClose(s_rtl_fd);
     s_rtl_fd = -1;
-    btd.rtl_fw_loaded = 1;
-    btd.state = BTD_STATE_READ_BD_ADDR;
+    btd_lock();
+    if (!btd.closing && s_btd_active) {
+      btd_rtl_finish_locked();
+    }
+    btd_unlock();
     return;
   }
 
   uint32_t patch_offset = 0;
   uint16_t patch_length = 0;
-  uint16_t target_chip_id = btd.rtl_rom_ver + 1;
+  uint16_t target_chip_id = (uint16_t)(rom_ver + 1U);
 
   for (int i = 0; i < num_patches; i++) {
     uint16_t cid = meta[i * 2] | (meta[i * 2 + 1] << 8);
@@ -685,8 +792,11 @@ static void btd_rtl_init_firmware(void) {
     xlog_code("BTD: No matching RTL patch for chip_id", (int32_t)target_chip_id);
     cellFsClose(s_rtl_fd);
     s_rtl_fd = -1;
-    btd.rtl_fw_loaded = 1;
-    btd.state = BTD_STATE_READ_BD_ADDR;
+    btd_lock();
+    if (!btd.closing && s_btd_active) {
+      btd_rtl_finish_locked();
+    }
+    btd_unlock();
     return;
   }
 
@@ -732,7 +842,7 @@ static void btd_evt_done(int32_t result, int32_t count, void *arg) {
   }
 
   if (result != CELL_OK) {
-    xlog_code("BTD: EVT IN error", result);
+    btd_record_usb_err_locked(result);
   } else if (count >= 2) {
     uint8_t evt_code = btd.evt_buf[0];
     uint8_t *p = &btd.evt_buf[2];
@@ -752,7 +862,7 @@ static void btd_evt_done(int32_t result, int32_t count, void *arg) {
             }
           } else if (op == 0xFC6D && status == 0) {
             btd.rtl_rom_ver = p[4];
-            xlog_code("BTD: Realtek ROM version", (int32_t)btd.rtl_rom_ver);
+            btd.log_rtl_rom = 1;
             btd.rtl_init_pending = 1;
             btd.cmd_complete = 1;
             btd.state = BTD_STATE_RTL_DOWNLOAD;
@@ -760,7 +870,7 @@ static void btd_evt_done(int32_t result, int32_t count, void *arg) {
             btd.cmd_complete = 1;
           } else if (op == HCI_OP_READ_BD_ADDR && status == 0 && count >= 12) {
             memcpy(btd.dongle_bdaddr, &p[4], 6);
-            btd_log_mac_addr("BTD: dongle BD_ADDR ", btd.dongle_bdaddr);
+            btd.log_dongle_bdaddr = 1;
             btd.cmd_complete = 1;
             btd.state = BTD_STATE_WRITE_SSP;
           } else if (op == HCI_OP_WRITE_SSP_MODE && status == 0) {
@@ -773,7 +883,7 @@ static void btd_evt_done(int32_t result, int32_t count, void *arg) {
             btd.cmd_complete = 1;
             btd.state = BTD_STATE_READY;
             btd.timer = 50; /* 500ms before connecting */
-            xlog("BTD: Dongle initialized and scanning (ready)");
+            btd.log_ready = 1;
           } else if (op == HCI_OP_INQUIRY_CANCEL) {
             btd.cmd_complete = 1;
           }
@@ -788,7 +898,6 @@ static void btd_evt_done(int32_t result, int32_t count, void *arg) {
       case HCI_EVT_CONN_REQUEST: {
         if (count >= 8) {
           if (btd.paused) {
-            xlog("BTD: Incoming connection ignored (wired mode active)");
             break;
           }
           /* Incoming connection request from gamepad */
@@ -796,7 +905,6 @@ static void btd_evt_done(int32_t result, int32_t count, void *arg) {
           memcpy(&accept_params[0], &p[0], 6);
           accept_params[6] = 0x00; /* Remain Master */
           btd_queue_cmd(HCI_OP_ACCEPT_CONN_REQ, 7, accept_params);
-          xlog("BTD: Incoming connection request accepted");
         }
         break;
       }
@@ -810,7 +918,9 @@ static void btd_evt_done(int32_t result, int32_t count, void *arg) {
           btd.acl_handle = p[1] | ((p[2] & 0x0F) << 8);
           btd.state = BTD_STATE_ACL_CONNECTED;
           btd.l2cap_timer = 500; /* 5.0s handshake watchdog */
-          xlog("BTD: ACL connected");
+          btd.acl_tx_drop_logged = 0;
+          btd.scan_log_cycles = 0;
+          btd.log_acl_conn = 1;
 
           /* Start continuous ACL bulk reading */
           if (btd.bulk_in_pipe >= 0) {
@@ -820,6 +930,7 @@ static void btd_evt_done(int32_t result, int32_t count, void *arg) {
             if (r != CELL_OK) {
               btd.acl_in_busy = 0;
               if (s_btd_pending > 0) s_btd_pending--;
+              btd_record_usb_err_locked(r);
             }
           }
 
@@ -847,9 +958,13 @@ static void btd_evt_done(int32_t result, int32_t count, void *arg) {
 
       case HCI_EVT_DISCONN_COMPLETE: {
         uint8_t reason = (count >= 6) ? p[3] : 0;
-        void *dead_unit = btd.swpro_unit;
-        btd.swpro_unit = NULL;
-        xlog_code("BTD: Disconnected, reason", (int32_t)reason);
+        if (btd.swpro_unit != NULL) {
+          btd.pending_unit_destroy = btd.swpro_unit;
+          btd.swpro_unit = NULL;
+        }
+        btd.pending_unit_create = 0;
+        btd.last_disconn_reason = reason;
+        btd.log_disconn = 1;
         btd.acl_handle = 0xFFFF;
         btd.ctrl_rcid = 0;
         btd.intr_rcid = 0;
@@ -865,11 +980,6 @@ static void btd_evt_done(int32_t result, int32_t count, void *arg) {
         } else {
           btd.state = BTD_STATE_READY;
           btd.timer = 100; /* Retry in 1 second */
-        }
-        if (dead_unit != NULL) {
-          btd_unlock();
-          btd_destroy_switch_unit(dead_unit);
-          btd_lock();
         }
         break;
       }
@@ -912,7 +1022,7 @@ static void btd_evt_done(int32_t result, int32_t count, void *arg) {
         break;
 
       case HCI_EVT_INQUIRY_COMPLETE: {
-        xlog("BTD: Inquiry complete, switching back to direct connect");
+        btd.log_inq_complete = 1;
         btd.state = BTD_STATE_READY;
         btd.timer = 10;
         break;
@@ -934,13 +1044,12 @@ static void btd_evt_done(int32_t result, int32_t count, void *arg) {
           } else {
             cod = p[9] | (p[10] << 8) | (p[11] << 16);
           }
-          btd_log_mac_addr("BTD: Found device in inquiry scan: ", bd);
-          xlog_code("BTD: Device CoD", (int32_t)cod);
           if (((cod >> 8) & 0x1F) != 0x05) {
-            xlog("BTD: Ignoring non-controller device (CoD major != Peripheral)");
             break;
           }
-          xlog("BTD: Connecting to discovered controller...");
+          memcpy(btd.inq_bdaddr, bd, 6);
+          btd.inq_cod = cod;
+          btd.log_inq_found = 1;
           btd.l2cap_fail_count = 0;
           memcpy(btd.target_bdaddr, bd, 6);
           btd.mac_save_pending = 1;
@@ -951,9 +1060,6 @@ static void btd_evt_done(int32_t result, int32_t count, void *arg) {
       }
 
       default:
-        if (evt_code != HCI_EVT_COMMAND_STATUS && evt_code != HCI_EVT_COMMAND_COMPLETE) {
-          xlog_code("BTD: Unhandled event code", (int32_t)evt_code);
-        }
         break;
     }
   }
@@ -966,7 +1072,7 @@ static void btd_evt_done(int32_t result, int32_t count, void *arg) {
     if (r != CELL_OK) {
       btd.evt_busy = 0;
       if (s_btd_pending > 0) s_btd_pending--;
-      xlog_code("BTD: Re-arm EVT IN failed", r);
+      btd_record_usb_err_locked(r);
     }
   }
   if (s_btd_pending > 0) s_btd_pending--;
@@ -1013,7 +1119,7 @@ static void btd_kick_acl_tx_locked(void) {
   if (r != CELL_OK) {
     btd.bulk_out_busy = 0;
     if (s_btd_pending > 0) s_btd_pending--;
-    xlog_code("BTD bulk out submit failed", r);
+    btd_record_usb_err_locked(r);
   }
 }
 
@@ -1027,7 +1133,10 @@ static int32_t btd_enqueue_acl_l2cap_locked(uint16_t dcid, const uint8_t *payloa
 
   uint8_t next = (uint8_t)((s_acl_tx_head + 1U) % BTD_ACL_TX_QUEUE_LEN);
   if (next == s_acl_tx_tail) {
-    xlog("BTD ACL TX queue full, dropping packet");
+    if (btd.acl_tx_drop_logged < 3U) {
+      btd.acl_tx_drop_logged++;
+      btd.log_acl_tx_drop = 1;
+    }
     return -1;
   }
 
@@ -1047,7 +1156,7 @@ static void btd_bulk_out_done(int32_t result, int32_t count, void *arg) {
   btd_lock();
   btd.bulk_out_busy = 0;
   if (result != CELL_OK) {
-    xlog_code("BTD bulk out transfer failed", result);
+    btd_record_usb_err_locked(result);
   }
   btd_kick_acl_tx_locked();
   if (s_btd_pending > 0) s_btd_pending--;
@@ -1122,7 +1231,7 @@ static void btd_acl_in_done(int32_t result, int32_t count, void *arg) {
   btd_lock();
   btd.acl_in_busy = 0;
   if (result != CELL_OK) {
-    xlog_code("BTD: ACL IN error", result);
+    btd_record_usb_err_locked(result);
   }
   if (btd.closing) {
     if (s_btd_pending > 0) s_btd_pending--;
@@ -1191,22 +1300,10 @@ static void btd_acl_in_done(int32_t result, int32_t count, void *arg) {
               /* Both channels open! Switch Pro Bluetooth is ACTIVE */
               btd.state = BTD_STATE_HID_ACTIVE;
               btd.l2cap_fail_count = 0;
-              xlog("BTD: HID interrupt channel opened and active!");
+              btd.log_hid_open = 1;
 
               if (btd.swpro_unit == NULL) {
-                btd_unlock();
-                void *new_unit = btd_create_switch_unit();
-                btd_lock();
-                if (!btd.closing && btd.state == BTD_STATE_HID_ACTIVE && btd.swpro_unit == NULL) {
-                  btd.swpro_unit = new_unit;
-                  if (new_unit != NULL) {
-                    btd_start_swpro_init(new_unit);
-                  }
-                } else if (new_unit != NULL) {
-                  btd_unlock();
-                  btd_destroy_switch_unit(new_unit);
-                  btd_lock();
-                }
+                btd.pending_unit_create = 1;
               }
             }
           }
@@ -1224,21 +1321,15 @@ static void btd_acl_in_done(int32_t result, int32_t count, void *arg) {
         }
 
         if (rep != NULL) {
-          static uint8_t s_in_logged = 0;
-          if (!s_in_logged) {
-            s_in_logged = 1;
-            xlog_code("BTD: First HID input report ID", (int32_t)rep[0]);
-            xlog_code("BTD: First HID input report len", rlen);
+          if (!btd.first_rpt_logged) {
+            btd.first_rpt_logged = 1;
+            btd.first_rpt_id = rep[0];
+            btd.first_rpt_len = rlen;
+            btd.log_first_rpt = 1;
           }
           if (btd.swpro_unit != NULL) {
             btd_push_report(btd.swpro_unit, rep, rlen);
           }
-        }
-      } else {
-        static uint32_t s_other_cid_count = 0;
-        if (s_other_cid_count++ < 3) {
-          xlog_code("BTD: ACL IN other CID", (int32_t)cid);
-          xlog_code("BTD: ACL IN other len", (int32_t)l2cap_len);
         }
       }
     }
@@ -1252,7 +1343,7 @@ static void btd_acl_in_done(int32_t result, int32_t count, void *arg) {
     if (r != CELL_OK) {
       btd.acl_in_busy = 0;
       if (s_btd_pending > 0) s_btd_pending--;
-      xlog_code("BTD: Re-arm ACL IN failed", r);
+      btd_record_usb_err_locked(r);
     }
   }
   if (s_btd_pending > 0) s_btd_pending--;
@@ -1294,14 +1385,282 @@ static void btd_disconnect_locked(void);
 void btd_poll_tick(void) {
   uint8_t save_mac = 0;
   uint8_t mac_buf[6];
+  void *dead_unit = NULL;
+  uint8_t want_create = 0;
+  uint8_t do_rtl_init = 0;
+  uint8_t do_rtl_next = 0;
+  uint8_t close_rtl_fd = 0;
+
+  /* Deferred log snapshot (emitted outside btd_lock) */
+  uint8_t l_rtl_rom = 0, rtl_rom_val = 0;
+  uint8_t l_bdaddr = 0, dongle_mac[6];
+  uint8_t l_ready = 0, l_acl_conn = 0, l_hid_open = 0;
+  uint8_t l_disconn = 0, disconn_reason = 0;
+  uint8_t l_first_rpt = 0, first_rpt_id = 0; int32_t first_rpt_len = 0;
+  uint8_t l_inq_complete = 0, l_inq_found = 0, inq_mac[6]; uint32_t inq_cod = 0;
+  uint8_t l_acl_drop = 0, l_usb_err = 0; int32_t usb_err_code = 0;
+  uint8_t l_direct_conn = 0, direct_mac[6];
+  uint8_t l_conn_timeout = 0, l_inq_start = 0, l_inq_timeout = 0, l_l2cap_timeout = 0;
 
   btd_lock();
-  if (btd.mac_save_pending && !btd.closing) {
+  if (btd.closing || !s_btd_active) {
+    dead_unit = btd.pending_unit_destroy;
+    btd.pending_unit_destroy = NULL;
+    btd.pending_unit_create = 0;
+    if (s_rtl_fd >= 0) {
+      close_rtl_fd = 1;
+    }
+    btd_unlock();
+    if (close_rtl_fd) {
+      cellFsClose(s_rtl_fd);
+      s_rtl_fd = -1;
+      s_rtl_fw_rem = 0;
+      s_rtl_frag_total = 0;
+      s_rtl_frag_curr = 0;
+      s_rtl_j = 0;
+    }
+    if (dead_unit != NULL) {
+      btd_destroy_switch_unit(dead_unit);
+    }
+    return;
+  }
+
+  /* Snapshot deferred logs */
+  if (btd.log_rtl_rom) { l_rtl_rom = 1; rtl_rom_val = btd.rtl_rom_ver; btd.log_rtl_rom = 0; }
+  if (btd.log_dongle_bdaddr) { l_bdaddr = 1; memcpy(dongle_mac, btd.dongle_bdaddr, 6); btd.log_dongle_bdaddr = 0; }
+  if (btd.log_ready) { l_ready = 1; btd.log_ready = 0; }
+  if (btd.log_acl_conn) { l_acl_conn = 1; btd.log_acl_conn = 0; }
+  if (btd.log_hid_open) { l_hid_open = 1; btd.log_hid_open = 0; }
+  if (btd.log_disconn) { l_disconn = 1; disconn_reason = btd.last_disconn_reason; btd.log_disconn = 0; }
+  if (btd.log_first_rpt) { l_first_rpt = 1; first_rpt_id = btd.first_rpt_id; first_rpt_len = btd.first_rpt_len; btd.log_first_rpt = 0; }
+  if (btd.log_inq_complete) { l_inq_complete = 1; btd.log_inq_complete = 0; }
+  if (btd.log_inq_found) { l_inq_found = 1; memcpy(inq_mac, btd.inq_bdaddr, 6); inq_cod = btd.inq_cod; btd.log_inq_found = 0; }
+  if (btd.log_acl_tx_drop) { l_acl_drop = 1; btd.log_acl_tx_drop = 0; }
+  if (btd.log_usb_err) { l_usb_err = 1; usb_err_code = btd.last_usb_err_code; btd.log_usb_err = 0; }
+
+  /* Snapshot pending MAC save and virtual unit lifecycle */
+  if (btd.mac_save_pending) {
     memcpy(mac_buf, btd.target_bdaddr, 6);
     btd.mac_save_pending = 0;
     save_mac = 1;
   }
+  if (btd.pending_unit_destroy != NULL) {
+    dead_unit = btd.pending_unit_destroy;
+    btd.pending_unit_destroy = NULL;
+  }
+  if (btd.pending_unit_create && btd.state == BTD_STATE_HID_ACTIVE && btd.swpro_unit == NULL) {
+    want_create = 1;
+    btd.pending_unit_create = 0;
+  } else if (btd.pending_unit_create && btd.state != BTD_STATE_HID_ACTIVE) {
+    btd.pending_unit_create = 0;
+  }
+
+  btd_process_cmd_queue();
+
+  if (!btd.cmd_busy) {
+    switch (btd.state) {
+      case BTD_STATE_ATTACHED: {
+        btd_send_cmd_direct(HCI_OP_RESET, 0, NULL);
+        btd.state = BTD_STATE_RESET;
+        break;
+      }
+
+      case BTD_STATE_RESET: {
+        if (btd.cmd_complete) {
+          btd_send_cmd_direct(HCI_OP_RESET, 0, NULL);
+        }
+        break;
+      }
+
+      case BTD_STATE_RTL_READ_ROM: {
+        if (btd.cmd_complete) {
+          btd_send_cmd_direct(0xFC6D, 0, NULL);
+        }
+        break;
+      }
+
+      case BTD_STATE_RTL_DOWNLOAD: {
+        if (btd.rtl_init_pending) {
+          btd.rtl_init_pending = 0;
+          do_rtl_init = 1;
+        } else if (btd.cmd_complete) {
+          do_rtl_next = 1;
+        }
+        break;
+      }
+
+      case BTD_STATE_READ_BD_ADDR: {
+        if (btd.cmd_complete) {
+          btd_send_cmd_direct(HCI_OP_READ_BD_ADDR, 0, NULL);
+        }
+        break;
+      }
+
+      case BTD_STATE_WRITE_SSP: {
+        if (btd.cmd_complete) {
+          uint8_t ssp_mode = 0x01; /* Enable Secure Simple Pairing */
+          btd_send_cmd_direct(HCI_OP_WRITE_SSP_MODE, 1, &ssp_mode);
+        }
+        break;
+      }
+
+      case BTD_STATE_WRITE_COD: {
+        if (btd.cmd_complete) {
+          uint8_t cod[3] = {0x04, 0x02, 0x00}; /* Desktop Computer (Host) */
+          btd_send_cmd_direct(HCI_OP_WRITE_CLASS_OF_DEV, 3, cod);
+        }
+        break;
+      }
+
+      case BTD_STATE_WRITE_SCAN_ENABLE: {
+        if (btd.cmd_complete) {
+          uint8_t scan = HCI_SCAN_INQUIRY_AND_PAGE; /* 0x03 */
+          btd_send_cmd_direct(HCI_OP_WRITE_SCAN_ENABLE, 1, &scan);
+        }
+        break;
+      }
+
+      case BTD_STATE_READY: {
+        if (btd.paused) {
+          break;
+        }
+        if (btd.timer > 0) {
+          btd.timer--;
+        } else {
+          /* Skip direct connect if no controller MAC has been learned yet (all 00 or FF) */
+          uint8_t valid_mac = 0;
+          int m;
+          for (m = 0; m < 6; m++) {
+            if (btd.target_bdaddr[m] != 0x00 && btd.target_bdaddr[m] != 0xFF) {
+              valid_mac = 1;
+              break;
+            }
+          }
+          if (!valid_mac) {
+            btd.state = BTD_STATE_INQUIRY;
+            btd.timer = 0;
+            break;
+          }
+
+          /* Direct Connection to stored controller BD_ADDR (wire little-endian format) */
+          uint8_t conn_params[13];
+          memcpy(&conn_params[0], btd.target_bdaddr, 6);
+
+          conn_params[6] = 0x18; /* Packet Type 0xCC18 */
+          conn_params[7] = 0xCC;
+          conn_params[8] = 0x02; /* Page Scan Repetition Mode R2 (widest window) */
+          conn_params[9] = 0x00; /* Reserved */
+          conn_params[10] = 0x00; /* Clock Offset */
+          conn_params[11] = 0x00;
+          conn_params[12] = 0x00; /* Remain Master */
+
+          if (btd.scan_log_cycles < 3U) {
+            memcpy(direct_mac, &conn_params[0], 6);
+            l_direct_conn = 1;
+          }
+          btd_send_cmd_direct(HCI_OP_CREATE_CONN, 13, conn_params);
+          btd.state = BTD_STATE_CONNECTING;
+          btd.conn_timer = 300; /* 3.0 seconds timeout */
+        }
+        break;
+      }
+
+      case BTD_STATE_CONNECTING: {
+        if (btd.conn_timer > 0) {
+          btd.conn_timer--;
+        } else {
+          if (btd.scan_log_cycles < 3U) {
+            l_conn_timeout = 1;
+          }
+          btd_queue_cmd(HCI_OP_CREATE_CONN_CANCEL, 6, btd.target_bdaddr);
+          btd.state = BTD_STATE_INQUIRY;
+          btd.timer = 0;
+        }
+        break;
+      }
+
+      case BTD_STATE_INQUIRY: {
+        if (btd.timer > 0) {
+          btd.timer--;
+          if (btd.timer == 0) {
+            if (btd.scan_log_cycles < 3U) {
+              l_inq_timeout = 1;
+            }
+            btd_queue_cmd(HCI_OP_INQUIRY_CANCEL, 0, NULL);
+            btd.state = BTD_STATE_READY;
+            btd.timer = 150; /* 1.5s free listen window for incoming controller connection */
+          }
+        } else {
+          uint8_t inq_params[5] = {0x33, 0x8B, 0x9E, 0x03, 0x00}; /* GIAC, 3.84s window */
+          if (btd.scan_log_cycles < 3U) {
+            l_inq_start = 1;
+            btd.scan_log_cycles++;
+          }
+          btd_send_cmd_direct(HCI_OP_INQUIRY, 5, inq_params);
+          btd.timer = 384;
+        }
+        break;
+      }
+
+      case BTD_STATE_INQUIRY_CANCEL: {
+        if (btd.cmd_complete) {
+          btd.state = BTD_STATE_READY;
+          btd.timer = 150;
+        }
+        break;
+      }
+
+      case BTD_STATE_ACL_CONNECTED:
+      case BTD_STATE_L2CAP_OPENING_CTRL:
+      case BTD_STATE_L2CAP_CONFIG_CTRL:
+      case BTD_STATE_L2CAP_OPENING_INTR:
+      case BTD_STATE_L2CAP_CONFIG_INTR: {
+        if (btd.l2cap_timer > 0) {
+          btd.l2cap_timer--;
+        } else {
+          btd.l2cap_fail_count++;
+          l_l2cap_timeout = 1;
+          if (btd.l2cap_fail_count >= 2) {
+            btd.l2cap_fail_count = 0;
+            btd.rescan_pending = 1; /* Fall back to Inquiry after repeated L2CAP timeouts */
+          }
+          btd_disconnect_locked();
+          btd.state = BTD_STATE_READY;
+          btd.timer = 20;
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
   btd_unlock();
+
+  /* --- All cellFs*, xlog*, cellPadLdd*, show_msg run UNLOCKED below --- */
+  if (l_rtl_rom) xlog_code("BTD: Realtek ROM version", (int32_t)rtl_rom_val);
+  if (l_bdaddr) btd_log_mac_addr("BTD: dongle BD_ADDR ", dongle_mac);
+  if (l_ready) xlog("BTD: Dongle initialized and scanning (ready)");
+  if (l_acl_conn) xlog("BTD: ACL connected");
+  if (l_hid_open) xlog("BTD: HID interrupt channel opened and active!");
+  if (l_first_rpt) {
+    xlog_code("BTD: First HID input report ID", (int32_t)first_rpt_id);
+    xlog_code("BTD: First HID input report len", first_rpt_len);
+  }
+  if (l_disconn) xlog_code("BTD: Disconnected, reason", (int32_t)disconn_reason);
+  if (l_inq_complete && !l_inq_found) xlog("BTD: Inquiry complete, switching back to direct connect");
+  if (l_inq_found) {
+    btd_log_mac_addr("BTD: Found device in inquiry scan: ", inq_mac);
+    xlog_code("BTD: Device CoD", (int32_t)inq_cod);
+    xlog("BTD: Connecting to discovered controller...");
+  }
+  if (l_acl_drop) xlog("BTD ACL TX queue full, dropping packet");
+  if (l_usb_err) xlog_code("BTD USB transfer error", usb_err_code);
+  if (l_direct_conn) btd_log_mac_addr("BTD: Direct connection to BD_ADDR: ", direct_mac);
+  if (l_conn_timeout) xlog("BTD: Direct connection timeout, switching to Inquiry...");
+  if (l_inq_start) xlog("BTD: >>> STARTING INQUIRY SCAN FOR PAIRING CONTROLLERS <<<");
+  if (l_inq_timeout) xlog("BTD: Inquiry scan timeout, listening before direct connect");
+  if (l_l2cap_timeout) xlog("BTD: L2CAP handshake timeout, resetting link for auto-retry");
 
   if (save_mac) {
     int32_t fd;
@@ -1315,185 +1674,30 @@ void btd_poll_tick(void) {
     }
   }
 
-  btd_lock();
-  if (btd.closing) {
-    btd_unlock();
-    return;
+  if (dead_unit != NULL) {
+    btd_destroy_switch_unit(dead_unit);
   }
-  btd_process_cmd_queue();
-
-  if (btd.cmd_busy) {
-    btd_unlock();
-    return;
+  if (want_create) {
+    void *new_unit = btd_create_switch_unit();
+    if (new_unit != NULL) {
+      btd_lock();
+      if (!btd.closing && s_btd_active && btd.state == BTD_STATE_HID_ACTIVE &&
+          btd.swpro_unit == NULL && btd.pending_unit_destroy == NULL) {
+        btd.swpro_unit = new_unit;
+        btd_start_swpro_init(new_unit);
+        btd_unlock();
+      } else {
+        btd_unlock();
+        btd_destroy_switch_unit(new_unit);
+      }
+    }
   }
 
-  switch (btd.state) {
-    case BTD_STATE_ATTACHED: {
-      btd_send_cmd_direct(HCI_OP_RESET, 0, NULL);
-      btd.state = BTD_STATE_RESET;
-      break;
-    }
-
-    case BTD_STATE_RESET: {
-      if (btd.cmd_complete) {
-        btd_send_cmd_direct(HCI_OP_RESET, 0, NULL);
-      }
-      break;
-    }
-
-    case BTD_STATE_RTL_READ_ROM: {
-      if (btd.cmd_complete) {
-        btd_send_cmd_direct(0xFC6D, 0, NULL);
-      }
-      break;
-    }
-
-    case BTD_STATE_RTL_DOWNLOAD: {
-      if (btd.rtl_init_pending) {
-        btd.rtl_init_pending = 0;
-        btd_rtl_init_firmware();
-      } else if (btd.cmd_complete) {
-        btd_rtl_send_next_chunk();
-      }
-      break;
-    }
-
-    case BTD_STATE_READ_BD_ADDR: {
-      if (btd.cmd_complete) {
-        btd_send_cmd_direct(HCI_OP_READ_BD_ADDR, 0, NULL);
-      }
-      break;
-    }
-
-    case BTD_STATE_WRITE_SSP: {
-      if (btd.cmd_complete) {
-        uint8_t ssp_mode = 0x01; /* Enable Secure Simple Pairing */
-        btd_send_cmd_direct(HCI_OP_WRITE_SSP_MODE, 1, &ssp_mode);
-      }
-      break;
-    }
-
-    case BTD_STATE_WRITE_COD: {
-      if (btd.cmd_complete) {
-        uint8_t cod[3] = {0x04, 0x02, 0x00}; /* Desktop Computer (Host) */
-        btd_send_cmd_direct(HCI_OP_WRITE_CLASS_OF_DEV, 3, cod);
-      }
-      break;
-    }
-
-    case BTD_STATE_WRITE_SCAN_ENABLE: {
-      if (btd.cmd_complete) {
-        uint8_t scan = HCI_SCAN_INQUIRY_AND_PAGE; /* 0x03 */
-        btd_send_cmd_direct(HCI_OP_WRITE_SCAN_ENABLE, 1, &scan);
-      }
-      break;
-    }
-
-    case BTD_STATE_READY: {
-      if (btd.paused) {
-        break;
-      }
-      if (btd.timer > 0) {
-        btd.timer--;
-      } else {
-        /* Skip direct connect if no controller MAC has been learned yet (all 00 or FF) */
-        uint8_t valid_mac = 0;
-        int m;
-        for (m = 0; m < 6; m++) {
-          if (btd.target_bdaddr[m] != 0x00 && btd.target_bdaddr[m] != 0xFF) {
-            valid_mac = 1;
-            break;
-          }
-        }
-        if (!valid_mac) {
-          btd.state = BTD_STATE_INQUIRY;
-          btd.timer = 0;
-          break;
-        }
-
-        /* Direct Connection to stored controller BD_ADDR (wire little-endian format) */
-        uint8_t conn_params[13];
-        memcpy(&conn_params[0], btd.target_bdaddr, 6);
-
-        conn_params[6] = 0x18; /* Packet Type 0xCC18 */
-        conn_params[7] = 0xCC;
-        conn_params[8] = 0x02; /* Page Scan Repetition Mode R2 (widest window) */
-        conn_params[9] = 0x00; /* Reserved */
-        conn_params[10] = 0x00; /* Clock Offset */
-        conn_params[11] = 0x00;
-        conn_params[12] = 0x00; /* Remain Master */
-
-        btd_log_mac_addr("BTD: Direct connection to BD_ADDR: ", &conn_params[0]);
-        btd_send_cmd_direct(HCI_OP_CREATE_CONN, 13, conn_params);
-        btd.state = BTD_STATE_CONNECTING;
-        btd.conn_timer = 300; /* 3.0 seconds timeout */
-      }
-      break;
-    }
-
-    case BTD_STATE_CONNECTING: {
-      if (btd.conn_timer > 0) {
-        btd.conn_timer--;
-      } else {
-        xlog("BTD: Direct connection timeout, switching to Inquiry...");
-        btd_queue_cmd(HCI_OP_CREATE_CONN_CANCEL, 6, btd.target_bdaddr);
-        btd.state = BTD_STATE_INQUIRY;
-        btd.timer = 0;
-      }
-      break;
-    }
-
-    case BTD_STATE_INQUIRY: {
-      if (btd.timer > 0) {
-        btd.timer--;
-        if (btd.timer == 0) {
-          xlog("BTD: Inquiry scan timeout, listening before direct connect");
-          btd_queue_cmd(HCI_OP_INQUIRY_CANCEL, 0, NULL);
-          btd.state = BTD_STATE_READY;
-          btd.timer = 150; /* 1.5s free listen window for incoming controller connection */
-        }
-      } else {
-        uint8_t inq_params[5] = {0x33, 0x8B, 0x9E, 0x03, 0x00}; /* GIAC, 3.84s window */
-        xlog("BTD: >>> STARTING INQUIRY SCAN FOR PAIRING CONTROLLERS <<<");
-        btd_send_cmd_direct(HCI_OP_INQUIRY, 5, inq_params);
-        btd.timer = 384;
-      }
-      break;
-    }
-
-    case BTD_STATE_INQUIRY_CANCEL: {
-      if (btd.cmd_complete) {
-        btd.state = BTD_STATE_READY;
-        btd.timer = 150;
-      }
-      break;
-    }
-
-    case BTD_STATE_ACL_CONNECTED:
-    case BTD_STATE_L2CAP_OPENING_CTRL:
-    case BTD_STATE_L2CAP_CONFIG_CTRL:
-    case BTD_STATE_L2CAP_OPENING_INTR:
-    case BTD_STATE_L2CAP_CONFIG_INTR: {
-      if (btd.l2cap_timer > 0) {
-        btd.l2cap_timer--;
-      } else {
-        btd.l2cap_fail_count++;
-        xlog("BTD: L2CAP handshake timeout, resetting link for auto-retry");
-        if (btd.l2cap_fail_count >= 2) {
-          btd.l2cap_fail_count = 0;
-          btd.rescan_pending = 1; /* Fall back to Inquiry after repeated L2CAP timeouts */
-        }
-        btd_disconnect_locked();
-        btd.state = BTD_STATE_READY;
-        btd.timer = 20;
-      }
-      break;
-    }
-
-    default:
-      break;
+  if (do_rtl_init) {
+    btd_rtl_init_firmware();
+  } else if (do_rtl_next) {
+    btd_rtl_send_next_chunk();
   }
-  btd_unlock();
 }
 
 static void btd_disconnect_locked(void) {
@@ -1503,7 +1707,6 @@ static void btd_disconnect_locked(void) {
     params[1] = (uint8_t)((btd.acl_handle >> 8) & 0xFF);
     params[2] = 0x13; /* Remote User Terminated Connection */
     btd_queue_cmd(HCI_OP_DISCONNECT, 3, params);
-    xlog("BTD: User requested ACL disconnect");
   }
 }
 
@@ -1513,6 +1716,15 @@ int32_t btd_is_dongle_present(void) {
 
 int32_t btd_is_connected(void) {
   return (btd.state == BTD_STATE_HID_ACTIVE && btd.swpro_unit != NULL) ? 1 : 0;
+}
+
+int32_t btd_is_acl_tx_idle(void) {
+  int32_t idle;
+  btd_lock();
+  idle = (!btd.closing && btd.state == BTD_STATE_HID_ACTIVE &&
+          !btd.bulk_out_busy && s_acl_tx_head == s_acl_tx_tail) ? 1 : 0;
+  btd_unlock();
+  return idle;
 }
 
 const char *btd_get_status_str(void) {
@@ -1574,6 +1786,7 @@ int32_t btd_rescan_dongle(void) {
     return -1;
   }
   btd.paused = 0;
+  btd.scan_log_cycles = 0;
   if (btd.state == BTD_STATE_INQUIRY || btd.state == BTD_STATE_INQUIRY_CANCEL) {
     btd_unlock();
     return 0;

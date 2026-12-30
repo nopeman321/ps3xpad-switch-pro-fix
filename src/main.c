@@ -18,6 +18,7 @@
 #include "xpad_rumble.h"
 #include "bt_dongle.h"
 #include "xmb_ui.h"
+#include "xpad_policy.h"
 
 #define THREAD_NAME "xpaddt"
 #define STOP_THREAD_NAME "xpadds"
@@ -156,7 +157,7 @@
 // existence of this file enables auto-injection (see LOADER-WEDGE FIX above)
 #define XPAD_INJECT_OPT_IN_PATH "/dev_hdd0/plugins/xpad_auto_inject.txt"
 // existence of this file enables automatic PS3MAPI DS3 spoofing on boot
-#define XPAD_AUTO_SPOOF_OPT_IN_PATH "/dev_hdd0/plugins/xpad_auto_spoof.txt"
+// Opt-in file for auto-injecting xpad_game.sprx (OFF by default).
 
 #if XPAD_AUTO_INJECT
 // Cobra/Mamba syscall-8 dispatch and PS3MAPI opcodes (see TODO.md section 8).
@@ -284,7 +285,6 @@ static XPAD_INFO_t xpad_info[] = {
 	// CELL_USBD_ERROR_LDD_ALREADY_REGISTERED (0x80110006)
 	{0x2dc8, 0x301c, "8BitDo Ultimate 2C Wireless (2.4GHz dongle)"},
 	{0x2dc8, 0x3106, "8BitDo Ultimate Wireless / Pro 2 Wired"},
-	{0x2dc8, 0x3109, "8BitDo Ultimate Wireless (Bluetooth dongle)"},
 	{0x2dc8, 0x310a, "8BitDo Ultimate 2C Wireless (2.4GHz dongle v2)"},
 	{0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless (2.4GHz dongle)"},
 	{0x2dc8, 0x6001, "8BitDo SN30 Pro"},
@@ -459,6 +459,10 @@ typedef struct xpad_unit {
   uint32_t swpro_keepalive_timer;
   uint8_t swpro_gyro_mode;       /* 0 = SIXAXIS only, 1 = Gyro Aim on L2/ZL, 2 = Gyro Aim Always */
   uint8_t swpro_star_prev;       /* Edge detector for Star/Capture button overlay toggle */
+  uint8_t swpro_cap_in_game;     /* Latched on Capture rising edge (per unit) */
+  uint8_t swpro_cap_hold_fired;  /* Fired once per held Capture press (per unit) */
+  uint32_t swpro_cap_hold_ticks; /* Hold report counter (per unit) */
+  uint8_t spoof_combo_prev;      /* Edge detector for manual DS3 spoof toggle combo */
   uint8_t swpro_post_close_guard;/* Keeps pad neutral after overlay closes until buttons release */
   uint8_t swpro_recal_pending;   /* Pending gyro zero-bias recalibration */
   uint8_t swpro_recal_count;     /* Sample counter for multi-report gyro averaging */
@@ -469,8 +473,10 @@ typedef struct xpad_unit {
   int16_t swpro_gyr_bias_z;    /* Auto-calibration resting bias Z */
   uint8_t last_rumble_l;         /* Last left rumble value for BT keepalive */
   uint8_t last_rumble_r;         /* Last right rumble value for BT keepalive */
-  uint32_t rumble_err_backoff_ticks; /* Suppresses USB rumble retries after 0x80110001 / error */
-  uint8_t rumble_err_logged;     /* Logs once per consecutive rumble failure streak */
+  uint32_t rumble_backoff_ticks; /* Poll ticks to suppress rumble after 0x80110001 */
+  uint8_t rumble_err_count;      /* Backoff escalation level (resets on success) */
+  uint8_t rumble_err_logged;     /* Lifetime 0x80110001 log count (never reset) */
+  uint8_t rumble_was_nonzero;    /* Nonzero if last sent rumble was active */
 
   /* Buffer for interrupt transfer */
   unsigned char data[0];
@@ -492,7 +498,7 @@ static int32_t xpad_attach(int32_t dev_id);
 static int32_t xpad_detach(int32_t dev_id);
 static int32_t xpad_detach_all(void);
 static int32_t xpad_read_input(XPAD_UNIT_t *unit, void *data);
-static void xpad_read_report(int32_t id, uint8_t *readBuf);
+static void xpad_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf);
 static int32_t xpad_set_led(XPAD_UNIT_t *unit, uint8_t led);
 static int32_t xpad_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval);
 
@@ -502,7 +508,7 @@ static int32_t xpadw_attach(int32_t dev_id);
 static int32_t xpadw_detach(int32_t dev_id);
 static int32_t xpadw_detach_all(void);
 static int32_t xpadw_read_input(XPAD_UNIT_t *unit, void *data);
-static void xpadw_read_report(int32_t id, uint8_t *readBuf);
+static void xpadw_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf);
 static int32_t xpadw_set_led(XPAD_UNIT_t *unit, uint8_t led);
 static int32_t xpadw_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval);
 
@@ -926,10 +932,15 @@ static void xlog_proc(const char *what, const char *name, uint32_t pid) {
 }
 // ---------------------------------------------------------------------------
 
-// find the display name for a VID/PID across the built-in and user tables
+// find the display name for a VID/PID across user overrides and built-in tables
 static const char *find_device_name(uint16_t vid, uint16_t pid) {
   int32_t i;
 
+  for (i = 0; i < extra_count; i++) {
+    if (extra_info[i].vid == vid && extra_info[i].pid == pid) {
+      return(extra_info[i].name);
+    }
+  }
   for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
     if (xpad_info[i].vid == vid && xpad_info[i].pid == pid) {
       return(xpad_info[i].name);
@@ -943,11 +954,6 @@ static const char *find_device_name(uint16_t vid, uint16_t pid) {
   for (i = 0; i < MAX_SWITCH_DEV_NUM; i++) {
     if (switch_info[i].vid == vid && switch_info[i].pid == pid) {
       return(switch_info[i].name);
-    }
-  }
-  for (i = 0; i < extra_count; i++) {
-    if (extra_info[i].vid == vid && extra_info[i].pid == pid) {
-      return(extra_info[i].name);
     }
   }
   return(NULL);
@@ -1004,21 +1010,44 @@ static char *trim_field(char *s) {
   return(s);
 }
 
-static int32_t builtin_known(uint16_t vid, uint16_t pid) {
+static uint8_t builtin_xtype(uint16_t vid, uint16_t pid) {
   int32_t i;
+  int32_t xpad_budget_default = XPAD_BUILTIN_LDD_BUDGET - MAX_BTD_DEV_NUM - MAX_SWITCH_DEV_NUM - MAX_XPADW_DEV_NUM;
 
-  for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
+  if (xpad_budget_default > MAX_XPAD_DEV_NUM) {
+    xpad_budget_default = MAX_XPAD_DEV_NUM;
+  }
+  for (i = 0; i < xpad_budget_default; i++) {
     if (xpad_info[i].vid == vid && xpad_info[i].pid == pid) {
-      return(1);
+      return(XTYPE_XBOX360);
     }
   }
   for (i = 0; i < MAX_XPADW_DEV_NUM; i++) {
     if (xpadw_info[i].vid == vid && xpadw_info[i].pid == pid) {
-      return(1);
+      return(XTYPE_XBOX360W);
     }
   }
   for (i = 0; i < MAX_SWITCH_DEV_NUM; i++) {
     if (switch_info[i].vid == vid && switch_info[i].pid == pid) {
+      return(XTYPE_SWITCH_PRO);
+    }
+  }
+  for (i = 0; i < MAX_BTD_DEV_NUM; i++) {
+    if (btd_info[i].vid == vid && btd_info[i].pid == pid) {
+      return(XTYPE_BTD);
+    }
+  }
+  return(0);
+}
+
+static uint8_t extra_override_xtype(uint16_t vid, uint16_t pid, uint8_t *out_xtype) {
+  int32_t i;
+
+  for (i = 0; i < extra_count; i++) {
+    if (extra_info[i].vid == vid && extra_info[i].pid == pid) {
+      if (out_xtype != NULL) {
+        *out_xtype = extra_info[i].xtype;
+      }
       return(1);
     }
   }
@@ -1167,13 +1196,20 @@ static void load_extra_devices(void) {
       continue;
     }
 
-    // registering the same VID/PID twice with different LDD ops is
-    // undefined, so keep the first entry (built-ins win over the file).
-    // built-in duplicates are skipped silently - listing an already
-    // supported pad in the file is harmless
-    if (builtin_known(vid, pid)) {
-      line = next;
-      continue;
+    // Silently skip duplicates whose xtype matches an active built-in entry.
+    // When the user specifies a DIFFERENT xtype for a built-in VID/PID (e.g.
+    // 2DC8:310B XTYPE_SWITCH_PRO for 8BitDo Pro 3 in Switch mode), store it
+    // as an explicit override; register_devices() and probes honor extra_info.
+    // Unbudgeted tail entries from xpad_info[] can also be enabled here.
+    {
+      uint8_t bx = builtin_xtype(vid, pid);
+      if (bx != 0) {
+        if (bx == xtype) {
+          line = next;
+          continue;
+        }
+        xlog_dev("xpad_devices.txt overriding built-in", vid, pid, 0);
+      }
     }
     if (extra_known(vid, pid)) {
       devlist_warn(line_no, "duplicate VID/PID");
@@ -1332,14 +1368,23 @@ static void data_transfer_done(int32_t result, int32_t count, void *arg) {
   unit_submit_end(unit); // this callback's reference
 }
 
-static void unit_flush_deferred_io(XPAD_UNIT_t *unit) {
-  uint8_t do_mac = 0, mac[6];
-  uint8_t do_first = 0, dump_len = 0, dump[16];
-  int32_t first_count = 0;
-  uint8_t do_in_err = 0, do_out_err = 0;
-  int32_t in_err_code = 0, out_err_code = 0;
-  uint16_t vid, pid;
+typedef struct {
+  uint8_t do_mac;
+  uint8_t mac[6];
+  uint8_t do_first;
+  uint8_t dump_len;
+  uint8_t dump[16];
+  int32_t first_count;
+  uint8_t do_in_err;
+  int32_t in_err_code;
+  uint8_t do_out_err;
+  int32_t out_err_code;
+  uint16_t vid;
+  uint16_t pid;
+} unit_deferred_io_t;
 
+static void unit_take_deferred_io(XPAD_UNIT_t *unit, unit_deferred_io_t *out) {
+  memset(out, 0, sizeof(*out));
   if (unit == NULL) {
     return;
   }
@@ -1347,69 +1392,95 @@ static void unit_flush_deferred_io(XPAD_UNIT_t *unit) {
     return;
   }
   if (unit->pending_mac_learn) {
-    memcpy(mac, unit->pending_mac, 6);
+    memcpy(out->mac, unit->pending_mac, 6);
     unit->pending_mac_learn = 0;
-    do_mac = 1;
+    out->do_mac = 1;
   }
   if (unit->pending_first_log) {
-    dump_len = unit->first_dump_len;
-    if (dump_len > 16) {
-      dump_len = 16;
+    out->dump_len = unit->first_dump_len;
+    if (out->dump_len > 16) {
+      out->dump_len = 16;
     }
-    if (dump_len > 0) {
-      memcpy(dump, unit->first_dump, dump_len);
+    if (out->dump_len > 0) {
+      memcpy(out->dump, unit->first_dump, out->dump_len);
     }
-    first_count = unit->first_in_count;
+    out->first_count = unit->first_in_count;
     unit->pending_first_log = 0;
-    do_first = 1;
+    out->do_first = 1;
   }
   if (unit->pending_in_err) {
-    in_err_code = unit->pending_in_err_code;
+    out->in_err_code = unit->pending_in_err_code;
     unit->pending_in_err = 0;
-    do_in_err = 1;
+    out->do_in_err = 1;
   }
   if (unit->pending_out_err) {
-    out_err_code = unit->pending_out_err_code;
+    out->out_err_code = unit->pending_out_err_code;
     unit->pending_out_err = 0;
-    do_out_err = 1;
+    out->do_out_err = 1;
   }
-  vid = unit->vid;
-  pid = unit->pid;
+  out->vid = unit->vid;
+  out->pid = unit->pid;
   (void)unlock_safe(unit->rb_mutex);
+}
 
-  if (do_mac) {
-    btd_learn_controller_mac(mac);
+static void unit_emit_deferred_io(const unit_deferred_io_t *io) {
+  if (io == NULL) {
+    return;
   }
-  if (do_first) {
+  if (io->do_mac) {
+    btd_learn_controller_mac(io->mac);
+  }
+  if (io->do_first) {
     char hex[160], *h = hex;
     uint8_t i;
-    for (i = 0; i < dump_len; i++) {
-      h = append_hex8(h, dump[i]);
+    for (i = 0; i < io->dump_len; i++) {
+      h = append_hex8(h, io->dump[i]);
     }
     *h = '\0';
-    xlog_dev("FIRST INPUT REPORT (16 bytes) for", vid, pid, 0);
+    xlog_dev("FIRST INPUT REPORT (16 bytes) for", io->vid, io->pid, 0);
     xlog(hex);
-    xlog_dev("first input report received from", vid, pid, first_count);
+    xlog_dev("first input report received from", io->vid, io->pid, io->first_count);
   }
-  if (do_in_err) {
-    xlog_dev("input transfer error on", vid, pid, in_err_code);
+  if (io->do_in_err) {
+    xlog_dev("input transfer error on", io->vid, io->pid, io->in_err_code);
   }
-  if (do_out_err) {
-    xlog_dev("OUT transfer failed for", vid, pid, out_err_code);
+  if (io->do_out_err) {
+    xlog_dev("OUT transfer failed for", io->vid, io->pid, io->out_err_code);
   }
+}
+
+static int32_t swpro_should_send_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval, uint8_t cfg_enabled) {
+  (void)lval;
+  (void)rval;
+  if (unit == NULL) {
+    return 0;
+  }
+  return xpad_should_send_rumble(unit->rumble_backoff_ticks, unit->is_bt,
+                                 unit->rumble_was_nonzero, cfg_enabled);
+}
+
+static void rumble_record_not_init_err(XPAD_UNIT_t *unit) {
+  if (unit == NULL) {
+    return;
+  }
+  unit->rumble_backoff_ticks = xpad_next_rumble_backoff(&unit->rumble_err_count);
 }
 
 static void data_transfer(XPAD_UNIT_t *unit) {
   int32_t r;
-  uint16_t vid, pid;
   if (!unit_submit_begin(unit)) {
     return;
   }
-  vid = unit->vid;
-  pid = unit->pid;
   if ((r = cellUsbdInterruptTransfer(unit->i_pipe, unit->data, unit->payload, data_transfer_done, unit)) != CELL_OK) {
-    unit_submit_end(unit);
-    xlog_dev("input transfer submit failed for", vid, pid, r); // after the ref is dropped, see above
+    if (lock_safe(unit->rb_mutex) == CELL_OK) {
+      unit->pending--;
+      if (unit->dbg_err_count < 5) {
+        unit->dbg_err_count++;
+        unit->pending_in_err_code = r;
+        unit->pending_in_err = 1;
+      }
+      (void)unlock_safe(unit->rb_mutex);
+    }
   }
 }
 
@@ -1733,18 +1804,9 @@ static void drain_rumble_queue(void) {
 
 static uint32_t injected_pids[PS3MAPI_MAX_PROC];
 
-// Settle tracking. A newly-created game process must NOT be injected
-// immediately (that mid-boot injection is the launch freeze - see the
-// XPAD_AUTO_INJECT note above). pending_pids[] holds candidate processes we
-// have seen but not yet injected, and pending_age[] counts how many consecutive
-// polls each has stayed alive; a candidate is only injected once its age
-// reaches XPAD_INJECT_SETTLE_POLLS, by which point it has settled into a running
-// game. Slots are kept in lockstep (pending_age[i] belongs to pending_pids[i]).
-// try_auto_inject() runs every ~2 s (see the poll loop), so the settle window
-// below is ~2 s * XPAD_INJECT_SETTLE_POLLS.
-#define XPAD_INJECT_SETTLE_POLLS 6 // ~12 s: comfortably past a game's own boot
-static uint32_t pending_pids[PS3MAPI_MAX_PROC];
-static int32_t  pending_age[PS3MAPI_MAX_PROC];
+// One-shot injection tracking: inject_thread is never resident at boot or
+// during game launch / trophy registration. It is spawned on demand for a
+// single manual toggle or one-shot AUTO trigger after >= 25 s in-game.
 
 // Budget for auto-inject log lines. A process whose injection keeps failing is
 // not marked injected, so try_auto_inject() retries it every ~2s; without a cap
@@ -1763,6 +1825,7 @@ static int32_t inject_log_budget = XPAD_INJECT_LOG_BUDGET;
 // vanishing silently. Written only by the injection thread, read by the poll
 // thread; a uint64_t load/store is atomic on the PPU so no lock is needed.
 static sys_ppu_thread_t inject_thread_id = (sys_ppu_thread_t)-1;
+static volatile uint8_t g_inject_thread_exited = 0;
 static volatile uint64_t inject_call_t0;
 // how long an in-flight load_module call may run before the watchdog logs it;
 // a healthy call returns in well under a second
@@ -1849,43 +1912,49 @@ static int32_t ps3mapi_get_proc_module_segments(uint32_t pid, int32_t mod_id, sy
 // libio.sprx via PS3MAPI GET_PROC_MEM / SET_PROC_MEM.
 // ---------------------------------------------------------------------------
 static uint8_t auto_inject_prx_enabled = 0;
-static uint8_t auto_spoof_enabled = 0;
 static volatile uint32_t g_active_game_pid = 0;
 static volatile uint8_t g_manual_spoof_req = 0;
+static volatile uint8_t g_auto_spoof_req = 0;
+static uint8_t g_pad_btn_pulse = 0;
+static xpad_auto_oneshot_state_t s_auto_oneshot;
+static uint8_t s_pending_clear_stale = 0;
 static volatile uint8_t g_cap_dbg_pending = 0;
 static uint8_t g_cap_dbg_rpt = 0;
 static uint8_t g_cap_dbg_b0 = 0;
 static uint8_t g_cap_dbg_b1 = 0;
 static uint8_t g_cap_dbg_b2 = 0;
-static volatile uint32_t g_cap_hold_ticks = 0;
-static volatile uint8_t g_cap_hold_fired = 0;
-static volatile uint64_t g_last_manual_spoof_usec = 0;
 static volatile uint8_t stop_requested = 0;
+static volatile uint8_t g_plugin_phase = XPAD_PHASE_STARTING;
 static uint32_t s_pending_ui_nav = 0;
 static uint8_t s_has_pending_ui_nav = 0;
 static XPAD_UNIT_t *s_pending_ui_unit = NULL;
 
 typedef uint32_t (*vshmain_get_running_mode_fn)(void);
-static vshmain_get_running_mode_fn s_vshmain_get_running_mode = NULL;
+static volatile vshmain_get_running_mode_fn s_vshmain_get_running_mode = NULL;
 
 static uint8_t is_in_xmb(void) {
   // vshmain_EB757101 (GetCurrentRunningMode): 0 = XMB, non-zero = in-game/app
-  if (s_vshmain_get_running_mode == NULL) {
-    s_vshmain_get_running_mode = (vshmain_get_running_mode_fn)getNIDfunc("vshmain", 0xEB757101U, 0);
+  vshmain_get_running_mode_fn fn = s_vshmain_get_running_mode;
+  if (fn == NULL) {
+    fn = (vshmain_get_running_mode_fn)getNIDfunc("vshmain", 0xEB757101U, 0);
+    s_vshmain_get_running_mode = fn;
   }
-  if (s_vshmain_get_running_mode == NULL) {
+  if (fn == NULL) {
     return 0; /* fail-closed */
   }
-  return (s_vshmain_get_running_mode() == 0U) ? 1 : 0;
+  return (fn() == 0U) ? 1 : 0;
 }
 
 static void swpro_handle_capture_btn_raw(XPAD_UNIT_t *unit, uint8_t star_now,
                                          uint8_t rpt_id, uint8_t b0, uint8_t b1, uint8_t b2) {
+  uint8_t in_xmb_edge = 0;
+
   if (unit == NULL) {
     return;
   }
   if (star_now && !unit->swpro_star_prev) {
-    if (!is_in_xmb()) {
+    in_xmb_edge = is_in_xmb();
+    if (!in_xmb_edge) {
       if (xmb_ui_is_open()) {
         xmb_ui_close();
       }
@@ -1894,8 +1963,6 @@ static void swpro_handle_capture_btn_raw(XPAD_UNIT_t *unit, uint8_t star_now,
       g_cap_dbg_b1 = b1;
       g_cap_dbg_b2 = b2;
       g_cap_dbg_pending = 1;
-      g_cap_hold_ticks = 1;
-      g_cap_hold_fired = 0;
     } else {
       uint8_t was_open = xmb_ui_is_open();
       xmb_ui_toggle();
@@ -1903,20 +1970,28 @@ static void swpro_handle_capture_btn_raw(XPAD_UNIT_t *unit, uint8_t star_now,
         unit->swpro_post_close_guard = 1;
       }
     }
-  } else if (star_now) {
-    /* In-game DS3 spoof requires a deliberate ~1.0s hold (avoiding spurious
-       single-frame/button-glitch triggers on PS3HEN). */
-    if (!is_in_xmb() && !g_cap_hold_fired) {
-      if (++g_cap_hold_ticks >= 60U) {
-        g_cap_hold_fired = 1;
-        g_manual_spoof_req = 1;
-      }
+  }
+  if (xpad_capture_hold_step(star_now, in_xmb_edge,
+                             &unit->swpro_star_prev, &unit->swpro_cap_in_game,
+                             &unit->swpro_cap_hold_ticks, &unit->swpro_cap_hold_fired)) {
+    g_manual_spoof_req = 1;
+  }
+}
+
+static void unit_handle_spoof_combo(XPAD_UNIT_t *unit, uint8_t combo_now) {
+  uint8_t prev;
+  if (unit == NULL) {
+    return;
+  }
+  prev = unit->spoof_combo_prev;
+  if (combo_now && !prev) {
+    if (xpad_combo_edge_step(combo_now, is_in_xmb(), &prev)) {
+      g_manual_spoof_req = 1;
     }
   } else {
-    g_cap_hold_ticks = 0;
-    g_cap_hold_fired = 0;
+    prev = combo_now;
   }
-  unit->swpro_star_prev = star_now;
+  unit->spoof_combo_prev = prev;
 }
 
 static void xlog_addr(const char *what, uint32_t addr) {
@@ -1968,14 +2043,15 @@ static uint32_t *resolve_vsh_opd(void *target_func) {
 }
 
 static inline int32_t insn_match(uint32_t a, uint32_t b) {
-  if (a == b) {
-    return 1;
-  }
-  // Allow differing 16-bit TOC displacements on r2-relative D-form instructions
-  if (((a ^ b) & 0xFFFF0000u) == 0 && (a & 0x001F0000u) == 0x00020000u) {
-    return 1;
-  }
-  return 0;
+  return xpad_insn_match(a, b);
+}
+
+static inline int32_t insn_match_relaxed(uint32_t a, uint32_t b) {
+  return xpad_insn_match_relaxed(a, b);
+}
+
+static int32_t sig_is_trivial(const uint32_t *buf, uint32_t n) {
+  return xpad_sig_is_trivial(buf, n);
 }
 
 static int32_t sig_match(const uint32_t *buf, const uint32_t *sig, uint32_t n) {
@@ -1988,19 +2064,96 @@ static int32_t sig_match(const uint32_t *buf, const uint32_t *sig, uint32_t n) {
   return 1;
 }
 
-static int32_t scan_func_range(uint32_t pid, uint32_t r_start, uint32_t r_end,
+static int32_t sig_match_relaxed(const uint32_t *buf, const uint32_t *sig, uint32_t n) {
+  uint32_t k;
+  if (sig_is_trivial(buf, n) || sig_is_trivial(sig, n)) {
+    return 0;
+  }
+  for (k = 0; k < n; k++) {
+    if (!insn_match_relaxed(buf[k], sig[k])) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static void xlog_scan_seg(uint32_t seg_start, uint32_t seg_end, uint32_t idx) {
+  char msg[192], *m;
+  if (!log_ok) {
+    return;
+  }
+  m = msg;
+  m = append_str(m, "mem-spoof: scan exec seg ");
+  m = append_int(m, (int32_t)idx);
+  m = append_str(m, " 0x");
+  m = append_hex32(m, seg_start);
+  m = append_str(m, "-0x");
+  m = append_hex32(m, seg_end);
+  xlog(msg);
+}
+
+static void xlog_elf_hdr(uint32_t phnum, uint32_t phentsize, int32_t valid) {
+  char msg[192], *m;
+  if (!log_ok) {
+    return;
+  }
+  m = msg;
+  m = append_str(m, "mem-spoof: EBOOT ELF phnum=");
+  m = append_int(m, (int32_t)phnum);
+  m = append_str(m, " phent=");
+  m = append_int(m, (int32_t)phentsize);
+  m = append_str(m, valid ? " ok" : " invalid");
+  xlog(msg);
+}
+
+static void xlog_scan_miss(uint32_t c_hint, uint32_t c_eboot, uint32_t c_prx,
+                           uint32_t c_low, uint32_t c_relaxed) {
+  char msg[192], *m;
+  if (!log_ok) {
+    return;
+  }
+  m = msg;
+  m = append_str(m, "mem-spoof: scan miss hint=");
+  m = append_int(m, (int32_t)c_hint);
+  m = append_str(m, " eboot=");
+  m = append_int(m, (int32_t)c_eboot);
+  m = append_str(m, " prx=");
+  m = append_int(m, (int32_t)c_prx);
+  m = append_str(m, " low=");
+  m = append_int(m, (int32_t)c_low);
+  m = append_str(m, " relaxed=");
+  m = append_int(m, (int32_t)c_relaxed);
+  xlog(msg);
+}
+
+typedef struct {
+  uint32_t page_buf[8 + 1024];
+  uint32_t opd_buf[1024];
+  uint8_t  probe[512];
+  uint32_t mod_ids[64];
+  char     mname[32];
+  char     mfile[SYS_PRX_MODULE_FILENAME_SIZE];
+  sys_prx_segment_info_t segs[10];
+  sys_prx_module_info_t  minfo;
+} spoof_scratch_t;
+
+static uint32_t find_opd_entry(spoof_scratch_t *sc, uint32_t pid, uint32_t func_addr);
+
+static int32_t scan_func_range(spoof_scratch_t *sc, uint32_t pid, uint32_t r_start, uint32_t r_end,
                                const uint32_t *sig, uint32_t sig_words,
                                uint32_t *out_addrs, uint32_t max_out,
-                               uint32_t *io_count, uint8_t skip_unmapped_64k) {
+                               uint32_t *io_count, uint8_t skip_unmapped_64k,
+                               uint8_t relaxed, uint8_t require_opd) {
   // 8-word tail prefix from previous contiguous page + 1024-word (4KB) page buffer
-  static uint32_t page_buf[8 + 1024];
+  uint32_t *page_buf = sc->page_buf;
   uint32_t addr, i;
   uint32_t scan_end = 0;
   uint32_t has_prev = 0;
   uint32_t overlap = sig_words - 1u;
   uint32_t pages_scanned = 0;
 
-  for (addr = r_start; addr < r_end; addr += 0x1000u) {
+  for (addr = r_start; addr < r_end; ) {
+    uint32_t step = 0x1000u;
     int32_t mr;
     uint32_t start_i;
     uint32_t end_i = 8u + 1024u - sig_words;
@@ -2020,52 +2173,89 @@ static int32_t scan_func_range(uint32_t pid, uint32_t r_start, uint32_t r_end,
         return -1;
       }
       has_prev = 0;
-      if (skip_unmapped_64k && (addr & 0xFFFFu) == 0 && (addr + 0xF000u) > addr) {
-        addr += 0xF000u;
+      if (skip_unmapped_64k && (addr & 0xFFFFu) == 0 &&
+          (addr + 0x10000u) > addr && (addr + 0x10000u) <= r_end) {
+        uint32_t probe_w = 0;
+        int32_t pr = ps3mapi_get_proc_mem(pid, (uint64_t)(addr + 0xF000u), &probe_w, 4u);
+        if ((uint32_t)pr == 0x80010003u) {
+          return -1;
+        }
+        if (pr != 0) {
+          step = 0x10000u;
+        }
       }
-      continue;
-    }
-    start_i = has_prev ? (8u - overlap) : 8u;
-    for (i = start_i; i <= end_i; i++) {
-      if (insn_match(page_buf[i], sig[0]) &&
-          insn_match(page_buf[i + 1u], sig[1]) &&
-          sig_match(&page_buf[i], sig, sig_words)) {
-        uint32_t hit = (uint32_t)((int32_t)addr + ((int32_t)i - 8) * 4);
-        if (*io_count == 0 || hit > out_addrs[*io_count - 1u]) {
-          out_addrs[(*io_count)++] = hit;
-          if (scan_end == 0) {
-            scan_end = hit + 0x10000u;
+    } else {
+      start_i = has_prev ? (8u - overlap) : 8u;
+      for (i = start_i; i <= end_i; i++) {
+        int32_t matched = 0;
+        if (relaxed) {
+          if (insn_match_relaxed(page_buf[i], sig[0]) &&
+              insn_match_relaxed(page_buf[i + 1u], sig[1]) &&
+              sig_match_relaxed(&page_buf[i], sig, sig_words)) {
+            matched = 1;
           }
-          if (*io_count >= max_out) {
-            return 1;
+        } else {
+          if (insn_match(page_buf[i], sig[0]) &&
+              insn_match(page_buf[i + 1u], sig[1]) &&
+              sig_match(&page_buf[i], sig, sig_words)) {
+            matched = 1;
+          }
+        }
+        if (matched) {
+          uint32_t hit = addr + (uint32_t)(((int32_t)i - 8) * 4);
+          if (require_opd && find_opd_entry(sc, pid, hit) == 0) {
+            continue;
+          }
+          if (*io_count == 0 || hit > out_addrs[*io_count - 1u]) {
+            out_addrs[(*io_count)++] = hit;
+            if (scan_end == 0 && (hit + 0x10000u) > hit) {
+              scan_end = hit + 0x10000u;
+            }
+            if (*io_count >= max_out) {
+              return 1;
+            }
           }
         }
       }
+      for (i = 0; i < overlap; i++) {
+        page_buf[8u - overlap + i] = page_buf[8u + 1024u - overlap + i];
+      }
+      has_prev = 1;
     }
-    for (i = 0; i < overlap; i++) {
-      page_buf[8u - overlap + i] = page_buf[8u + 1024u - overlap + i];
+    if (addr + step <= addr) {
+      break;
     }
-    has_prev = 1;
+    addr += step;
   }
   return 0;
 }
 
-static int32_t scan_eboot_exec_segments(uint32_t pid, const uint32_t *sig,
+static int32_t scan_eboot_exec_segments(spoof_scratch_t *sc, uint32_t pid, const uint32_t *sig,
                                         uint32_t sig_words, uint32_t *out_addrs,
-                                        uint32_t max_out, uint32_t *io_count) {
+                                        uint32_t max_out, uint32_t *io_count,
+                                        uint8_t relaxed, uint8_t require_opd) {
   uint8_t ehdr[64];
   uint32_t ph[14];
-  uint32_t phoff, phentsize, phnum, p;
+  uint32_t phoff, phentsize, phnum, p, exec_segs = 0;
   int32_t scanned_any = 0;
 
   if (ps3mapi_get_proc_mem(pid, 0x00010000ULL, ehdr, sizeof(ehdr)) != 0) {
+    if (!relaxed) {
+      xlog("mem-spoof: EBOOT ELF header read failed at 0x00010000");
+    }
     return 0;
   }
   if (ehdr[0] != 0x7Fu || ehdr[1] != 'E' || ehdr[2] != 'L' || ehdr[3] != 'F' ||
       ehdr[4] != 2u || ehdr[5] != 2u) {
+    if (!relaxed) {
+      xlog("mem-spoof: EBOOT ELF magic/class mismatch");
+    }
     return 0;
   }
   if (ehdr[0x20] != 0 || ehdr[0x21] != 0 || ehdr[0x22] != 0 || ehdr[0x23] != 0) {
+    if (!relaxed) {
+      xlog("mem-spoof: EBOOT ELF phoff > 4GB unsupported");
+    }
     return 0;
   }
   phoff = ((uint32_t)ehdr[0x24] << 24) | ((uint32_t)ehdr[0x25] << 16) |
@@ -2073,7 +2263,13 @@ static int32_t scan_eboot_exec_segments(uint32_t pid, const uint32_t *sig,
   phentsize = ((uint16_t)ehdr[0x36] << 8) | (uint16_t)ehdr[0x37];
   phnum     = ((uint16_t)ehdr[0x38] << 8) | (uint16_t)ehdr[0x39];
   if (phentsize != 56u || phnum == 0 || phnum > 32u) {
+    if (!relaxed) {
+      xlog_elf_hdr(phnum, phentsize, 0);
+    }
     return 0;
+  }
+  if (!relaxed) {
+    xlog_elf_hdr(phnum, phentsize, 1);
   }
   for (p = 0; p < phnum; p++) {
     uint32_t p_type, p_flags, p_vaddr, p_memsz;
@@ -2086,15 +2282,21 @@ static int32_t scan_eboot_exec_segments(uint32_t pid, const uint32_t *sig,
     p_vaddr = ph[5];
     p_memsz = ph[11];
     if (p_type == 1u && (p_flags & 1u) != 0 && ph[4] == 0 && ph[10] == 0 &&
-        p_memsz > 0 && p_memsz <= 0x04000000u) {
+        p_memsz > 0 && p_memsz <= 0x08000000u &&
+        (p_vaddr + p_memsz) > p_vaddr && (p_vaddr + p_memsz) <= 0xFFFFEFFFu) {
       uint32_t seg_start = p_vaddr & ~0xFFFu;
       uint32_t seg_end = (p_vaddr + p_memsz + 0xFFFu) & ~0xFFFu;
       if (seg_end > seg_start) {
-        int32_t sr = scan_func_range(pid, seg_start, seg_end,
-                                     sig, sig_words, out_addrs, max_out, io_count, 0);
+        int32_t sr;
+        if (!relaxed) {
+          xlog_scan_seg(seg_start, seg_end, exec_segs);
+        }
+        exec_segs++;
+        sr = scan_func_range(sc, pid, seg_start, seg_end, sig, sig_words,
+                             out_addrs, max_out, io_count, 0, relaxed, require_opd);
         scanned_any = 1;
-        if (sr < 0) {
-          return -1;
+        if (sr < 0 || sr > 0) {
+          return sr;
         }
         if (*io_count > 0) {
           return 1;
@@ -2102,13 +2304,17 @@ static int32_t scan_eboot_exec_segments(uint32_t pid, const uint32_t *sig,
       }
     }
   }
+  if (!relaxed && exec_segs == 0) {
+    xlog("mem-spoof: EBOOT ELF had 0 executable PT_LOAD segments");
+  }
   return scanned_any ? 0 : -2;
 }
 
-static uint32_t find_game_funcs(uint32_t pid, uint32_t hint_addr, const uint32_t *sig,
+static uint32_t find_game_funcs(spoof_scratch_t *sc, uint32_t pid, uint32_t hint_addr, const uint32_t *sig,
                                 uint32_t sig_words, uint32_t *out_addrs, uint32_t max_out) {
   uint32_t count = 0;
-  uint32_t win_start, win_end;
+  uint32_t c_hint = 0, c_eboot = 0, c_prx = 0, c_low = 0, c_relaxed = 0;
+  uint32_t win_start, win_end, core_words;
   int32_t sr;
 
   if (sig_words < 2u || sig_words > 8u || hint_addr == 0 || max_out == 0) {
@@ -2118,33 +2324,73 @@ static uint32_t find_game_funcs(uint32_t pid, uint32_t hint_addr, const uint32_t
   // 1. Probe 2 MB window around hint_addr first
   win_start = (hint_addr >= 0x00100000u) ? ((hint_addr - 0x00100000u) & ~0xFFFu) : 0x00010000u;
   win_end = (hint_addr <= 0xFFEFFFFFu) ? ((hint_addr + 0x00100000u) & ~0xFFFu) : 0xFFFFF000u;
-  if (scan_func_range(pid, win_start, win_end, sig, sig_words, out_addrs, max_out, &count, 0) != 0 ||
-      count > 0) {
+  sr = scan_func_range(sc, pid, win_start, win_end, sig, sig_words, out_addrs, max_out, &count, 0, 0, 0);
+  c_hint = count;
+  if (sr != 0 || count > 0) {
     return count;
   }
 
-  // 2. Scan only the EBOOT's executable PT_LOAD segments
-  sr = scan_eboot_exec_segments(pid, sig, sig_words, out_addrs, max_out, &count);
-  if (sr < 0 || count > 0) {
+  // 2. Scan the EBOOT's executable PT_LOAD segments (-2 = no exec segs, fall through)
+  sr = scan_eboot_exec_segments(sc, pid, sig, sig_words, out_addrs, max_out, &count, 0, 0);
+  c_eboot = count;
+  if (sr == -1 || sr > 0 || count > 0) {
     return count;
   }
 
-  // 3. Bounded PRX scan (0x30000000..0x34000000) skipping unmapped 64 KB blocks.
-  //    Do NOT brute-force 0x00010000..0x10000000 / 0x34000000..0x40000000 on
-  //    PS3HEN: thousands of unmapped GET_PROC_MEM probes can panic LV2.
-  scan_func_range(pid, 0x30000000u, 0x34000000u,
-                  sig, sig_words, out_addrs, max_out, &count, 1);
+  // 3. Scan full PRX space (0x30000000..0x40000000) skipping verified unmapped 64 KB blocks
+  sr = scan_func_range(sc, pid, 0x30000000u, 0x40000000u,
+                       sig, sig_words, out_addrs, max_out, &count, 1, 0, 0);
+  c_prx = count;
+  if (sr != 0 || count > 0) {
+    return count;
+  }
+
+  // 4. Bounded low-range fallback (0x00010000..0x10000000) for retail EBOOTs / non-standard ELFs
+  sr = scan_func_range(sc, pid, 0x00010000u, 0x10000000u,
+                       sig, sig_words, out_addrs, max_out, &count, 1, 0, 0);
+  c_low = count;
+  if (sr != 0 || count > 0) {
+    return count;
+  }
+
+  // 5. Relaxed 6-word core fallback (tolerates r2 TOC & r1 stack-slot variations; requires valid OPD)
+  core_words = (sig_words >= 6u) ? 6u : sig_words;
+  if (!sig_is_trivial(sig, core_words)) {
+    sr = scan_func_range(sc, pid, win_start, win_end,
+                         sig, core_words, out_addrs, max_out, &count, 0, 1, 1);
+    if (sr == 0 && count == 0) {
+      sr = scan_eboot_exec_segments(sc, pid, sig, core_words, out_addrs, max_out, &count, 1, 1);
+      if (sr == -2) {
+        sr = 0;
+      }
+    }
+    if (sr == 0 && count == 0) {
+      sr = scan_func_range(sc, pid, 0x30000000u, 0x40000000u,
+                           sig, core_words, out_addrs, max_out, &count, 1, 1, 1);
+    }
+    if (sr == 0 && count == 0) {
+      sr = scan_func_range(sc, pid, 0x00010000u, 0x10000000u,
+                           sig, core_words, out_addrs, max_out, &count, 1, 1, 1);
+    }
+    c_relaxed = count;
+    if (c_relaxed > 0) {
+      xlog_code("mem-spoof: relaxed OPD-verified matches found", (int32_t)c_relaxed);
+      return count;
+    }
+  }
+
+  xlog_scan_miss(c_hint, c_eboot, c_prx, c_low, c_relaxed);
   return count;
 }
 
-static int32_t probe_eboot_cave(uint32_t pid, uint32_t phoff, uint32_t phnum,
+static int32_t probe_eboot_cave(spoof_scratch_t *sc, uint32_t pid, uint32_t phoff, uint32_t phnum,
                                 uint32_t skip_p, uint32_t cave, uint32_t page_end,
                                 uint32_t need_bytes) {
-  static uint8_t probe[512];
+  uint8_t *probe = sc->probe;
   uint32_t ph[14];
   uint32_t q, i;
 
-  if (need_bytes > sizeof(probe) || cave + need_bytes > page_end || cave + need_bytes < cave) {
+  if (need_bytes > sizeof(sc->probe) || cave + need_bytes > page_end || cave + need_bytes < cave) {
     return 0;
   }
   for (q = 0; q < phnum; q++) {
@@ -2174,7 +2420,7 @@ static int32_t probe_eboot_cave(uint32_t pid, uint32_t phoff, uint32_t phnum,
   return 1;
 }
 
-static uint32_t find_eboot_cave(uint32_t pid, uint32_t need_bytes) {
+static uint32_t find_eboot_cave(spoof_scratch_t *sc, uint32_t pid, uint32_t need_bytes) {
   uint8_t ehdr[64];
   uint32_t ph[14];
   uint32_t phoff, phentsize, phnum, p, pass;
@@ -2226,7 +2472,7 @@ static uint32_t find_eboot_cave(uint32_t pid, uint32_t need_bytes) {
           }
           page_end = (seg_end + 0xFFFFu) & ~0xFFFFu;
         }
-        if (probe_eboot_cave(pid, phoff, phnum, p, cave, page_end, need_bytes)) {
+        if (probe_eboot_cave(sc, pid, phoff, phnum, p, cave, page_end, need_bytes)) {
           return cave;
         }
       }
@@ -2235,39 +2481,81 @@ static uint32_t find_eboot_cave(uint32_t pid, uint32_t need_bytes) {
   return 0;
 }
 
-static uint32_t find_opd_entry_range(uint32_t pid, uint32_t start, uint32_t end, uint32_t func_addr) {
-  static uint32_t buf[1024];
-  uint32_t addr, i;
+static uint32_t scan_opd_range(spoof_scratch_t *sc, uint32_t pid, uint32_t func_addr,
+                               uint32_t r_start, uint32_t r_end,
+                               uint8_t skip_unmapped_64k) {
+  uint32_t *buf = sc->opd_buf;
+  uint32_t addr, i, pages_scanned = 0;
 
-  for (addr = start; addr < end; addr += 0x1000u) {
-    if (ps3mapi_get_proc_mem(pid, (uint64_t)addr, buf, sizeof(buf)) != 0) {
-      continue;
+  for (addr = r_start; addr < r_end; ) {
+    uint32_t step = 0x1000u;
+    int32_t mr;
+
+    if (stop_requested || !running) {
+      return 0;
     }
-    for (i = 0; i < 1023u; i += 2u) {
-      if (buf[i] == func_addr) {
-        uint32_t toc = buf[i + 1u];
-        if (toc >= 0x00010000u && (toc & 3u) == 0 && toc != func_addr &&
-            ((i + 3u < 1024u && buf[i + 3u] == toc) || (i >= 2u && buf[i - 1u] == toc))) {
-          return addr + (i * 4u);
+    if ((++pages_scanned & 31u) == 0) {
+      sys_timer_usleep(1000);
+    }
+    if ((mr = ps3mapi_get_proc_mem(pid, (uint64_t)addr, buf, sizeof(sc->opd_buf))) != 0) {
+      if ((uint32_t)mr == 0x80010003u) {
+        return 0;
+      }
+      if (skip_unmapped_64k && (addr & 0xFFFFu) == 0 &&
+          (addr + 0x10000u) > addr && (addr + 0x10000u) <= r_end) {
+        uint32_t probe_w = 0;
+        int32_t pr = ps3mapi_get_proc_mem(pid, (uint64_t)(addr + 0xF000u), &probe_w, 4u);
+        if ((uint32_t)pr == 0x80010003u) {
+          return 0;
+        }
+        if (pr != 0) {
+          step = 0x10000u;
+        }
+      }
+    } else {
+      for (i = 0; i < 1023u; i += 2u) {
+        if (buf[i] == func_addr) {
+          uint32_t toc = buf[i + 1u];
+          if (toc >= 0x00010000u && (toc & 3u) == 0 && toc != func_addr &&
+              ((i + 3u < 1024u && buf[i + 3u] == toc) || (i >= 2u && buf[i - 1u] == toc))) {
+            return addr + (i * 4u);
+          }
         }
       }
     }
+    if (addr + step <= addr) {
+      break;
+    }
+    addr += step;
   }
   return 0;
 }
 
-static uint32_t find_opd_entry(uint32_t pid, uint32_t func_addr) {
+static uint32_t find_opd_entry(spoof_scratch_t *sc, uint32_t pid, uint32_t func_addr) {
   uint32_t start = func_addr & ~0xFFFu;
-  return find_opd_entry_range(pid, start, start + 0x00200000u, func_addr);
+  uint32_t end = (start <= 0xFF7FFFFFu) ? (start + 0x00800000u) : 0xFFFFF000u;
+  uint32_t opd = scan_opd_range(sc, pid, func_addr, start, end, 0);
+
+  if (opd != 0) {
+    return opd;
+  }
+  if (start > 0x00010000u && start < 0x10000000u) {
+    return scan_opd_range(sc, pid, func_addr, 0x00010000u, start, 1);
+  }
+  if (start > 0x30000000u) {
+    uint32_t back = (start >= 0x30800000u) ? (start - 0x00800000u) : 0x30000000u;
+    return scan_opd_range(sc, pid, func_addr, back, start, 1);
+  }
+  return 0;
 }
 
-static int32_t find_libio_segments(uint32_t pid, uint32_t *out_text_base, uint32_t *out_text_end,
+static int32_t find_libio_segments(spoof_scratch_t *sc, uint32_t pid, uint32_t *out_text_base, uint32_t *out_text_end,
                                    uint32_t *out_data_base, uint32_t *out_data_end) {
-  static uint32_t mod_ids[64];
-  static char mname[32];
-  static char mfile[SYS_PRX_MODULE_FILENAME_SIZE];
-  static sys_prx_segment_info_t segs[10];
-  static sys_prx_module_info_t minfo;
+  uint32_t *mod_ids = sc->mod_ids;
+  char *mname = sc->mname;
+  char *mfile = sc->mfile;
+  sys_prx_segment_info_t *segs = sc->segs;
+  sys_prx_module_info_t *minfo = &sc->minfo;
   uint32_t mi;
 
   *out_text_base = 0;
@@ -2275,7 +2563,7 @@ static int32_t find_libio_segments(uint32_t pid, uint32_t *out_text_base, uint32
   *out_data_base = 0;
   *out_data_end = 0;
 
-  memset(mod_ids, 0, sizeof(mod_ids));
+  memset(mod_ids, 0, sizeof(sc->mod_ids));
   if (ps3mapi_get_all_proc_modules(pid, mod_ids) != 0) {
     return -1;
   }
@@ -2285,27 +2573,27 @@ static int32_t find_libio_segments(uint32_t pid, uint32_t *out_text_base, uint32
     }
     ps3mapi_get_proc_module_name(pid, mod_ids[mi], mname);
     ps3mapi_get_proc_module_filename(pid, mod_ids[mi], mfile);
-    mname[sizeof(mname) - 1] = 0;
-    mfile[sizeof(mfile) - 1] = 0;
+    mname[sizeof(sc->mname) - 1] = 0;
+    mfile[sizeof(sc->mfile) - 1] = 0;
     if (strstr(mfile, "libio.sprx") != NULL || strcmp(mname, "sys_io") == 0) {
       int32_t mr;
       uint32_t si;
       xlog_proc("mem-spoof: found module", mfile[0] ? mfile : mname, mod_ids[mi]);
-      memset(&minfo, 0, sizeof(minfo));
-      memset(segs, 0, sizeof(segs));
-      memset(mfile, 0, sizeof(mfile));
-      minfo.size = sizeof(minfo);
-      minfo.filename = mfile;
-      minfo.filename_size = sizeof(mfile); /* 512 = SYS_PRX_MODULE_FILENAME_SIZE (matches webMAN) */
-      minfo.segments = segs;
-      minfo.segments_num = sizeof(segs) / sizeof(segs[0]); /* 10 (matches webMAN) */
-      mr = ps3mapi_get_proc_module_segments(pid, (int32_t)mod_ids[mi], &minfo);
+      memset(minfo, 0, sizeof(sc->minfo));
+      memset(segs, 0, sizeof(sc->segs));
+      memset(mfile, 0, sizeof(sc->mfile));
+      minfo->size = sizeof(sc->minfo);
+      minfo->filename = mfile;
+      minfo->filename_size = sizeof(sc->mfile); /* 512 = SYS_PRX_MODULE_FILENAME_SIZE (matches webMAN) */
+      minfo->segments = segs;
+      minfo->segments_num = sizeof(sc->segs) / sizeof(sc->segs[0]); /* 10 (matches webMAN) */
+      mr = ps3mapi_get_proc_module_segments(pid, (int32_t)mod_ids[mi], minfo);
       if (mr != 0) {
         xlog_code("mem-spoof: GET_PROC_MODULE_SEGMENTS failed", mr);
         return mr;
       }
-      xlog_code("mem-spoof: libio segments_num", (int32_t)minfo.segments_num);
-      for (si = 0; si < minfo.segments_num && si < 10u; si++) {
+      xlog_code("mem-spoof: libio segments_num", (int32_t)minfo->segments_num);
+      for (si = 0; si < minfo->segments_num && si < 10u; si++) {
         uint32_t sbase = (uint32_t)segs[si].base;
         uint32_t smem  = (uint32_t)segs[si].memsz;
         uint32_t send  = (sbase + smem + 0xFFFu) & ~0xFFFu;
@@ -2394,62 +2682,187 @@ static uint32_t emit_getdataextra_opd_stub(uint32_t *out, uint32_t orig_func) {
   return 24u;
 }
 
-#define SPOOF_MAX_SAVED_OPDS 6
 typedef struct {
   uint32_t pid;
-  uint32_t count;
-  uint32_t opd_addr[SPOOF_MAX_SAVED_OPDS];
-  uint32_t orig_entry[SPOOF_MAX_SAVED_OPDS];
-} spoof_save_t;
+  uint32_t opd_addr;
+  uint32_t orig_entry;
+  uint32_t stub_entry;
+} spoof_patch_rec_t;
 
-static spoof_save_t g_spoof_saves[PS3MAPI_MAX_PROC];
+typedef struct {
+  uint32_t pid;
+  uint32_t cave_addr;
+  uint32_t cave_words;
+} spoof_cave_cache_t;
 
-static spoof_save_t *spoof_save_slot(uint32_t pid, int32_t create) {
-  int32_t i, free_idx = -1;
+static spoof_patch_rec_t s_spoof_recs[PS3MAPI_MAX_PROC * 4];
+static spoof_cave_cache_t s_spoof_caves[PS3MAPI_MAX_PROC];
+
+static uint32_t spoof_cave_lookup(uint32_t pid, uint32_t need_words) {
+  int32_t i;
+  uint32_t hdr[5];
+
   for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
-    if (g_spoof_saves[i].pid == pid && pid != 0) {
-      return &g_spoof_saves[i];
+    if (s_spoof_caves[i].pid == pid && s_spoof_caves[i].cave_addr != 0 &&
+        s_spoof_caves[i].cave_words >= need_words) {
+      if (ps3mapi_get_proc_mem(pid, (uint64_t)s_spoof_caves[i].cave_addr, hdr, sizeof(hdr)) == 0 &&
+          xpad_is_cave_reusable(hdr)) {
+        return s_spoof_caves[i].cave_addr;
+      }
+      /* Invalidated: foreign code or unreadable page */
+      s_spoof_caves[i].pid = 0;
+      s_spoof_caves[i].cave_addr = 0;
+      s_spoof_caves[i].cave_words = 0;
+      return 0;
     }
-    if (free_idx < 0 && g_spoof_saves[i].pid == 0) {
+  }
+  return 0;
+}
+
+static void spoof_cave_store(uint32_t pid, uint32_t cave_addr, uint32_t cave_words) {
+  int32_t i, free_idx = -1;
+
+  for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
+    if (s_spoof_caves[i].pid == pid) {
+      s_spoof_caves[i].cave_addr = cave_addr;
+      s_spoof_caves[i].cave_words = cave_words;
+      return;
+    }
+    if (free_idx < 0 && s_spoof_caves[i].pid == 0) {
       free_idx = i;
     }
   }
-  if (create && free_idx >= 0) {
-    memset(&g_spoof_saves[free_idx], 0, sizeof(g_spoof_saves[free_idx]));
-    g_spoof_saves[free_idx].pid = pid;
-    return &g_spoof_saves[free_idx];
+  if (free_idx >= 0) {
+    s_spoof_caves[free_idx].pid = pid;
+    s_spoof_caves[free_idx].cave_addr = cave_addr;
+    s_spoof_caves[free_idx].cave_words = cave_words;
   }
-  return NULL;
 }
 
-static void spoof_save_forget(uint32_t pid) {
+static int32_t spoof_rec_has_pid(uint32_t pid) {
   int32_t i;
-  for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
-    if (g_spoof_saves[i].pid == pid) {
-      memset(&g_spoof_saves[i], 0, sizeof(g_spoof_saves[i]));
+
+  for (i = 0; i < (PS3MAPI_MAX_PROC * 4); i++) {
+    if (s_spoof_recs[i].pid == pid && s_spoof_recs[i].opd_addr != 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void spoof_rec_clear_pid(uint32_t pid) {
+  int32_t i;
+
+  for (i = 0; i < (PS3MAPI_MAX_PROC * 4); i++) {
+    if (s_spoof_recs[i].pid == pid) {
+      memset(&s_spoof_recs[i], 0, sizeof(s_spoof_recs[i]));
     }
   }
 }
 
-static int32_t mem_unspoof_process(uint32_t pid, const char *name) {
-  spoof_save_t *sv = spoof_save_slot(pid, 0);
-  uint32_t k, restored = 0;
-  int32_t r;
+static int32_t spoof_rec_any_live_in_mem(uint32_t pid) {
+  int32_t i;
 
-  if (sv == NULL || sv->count == 0) {
-    return -2;
-  }
-  for (k = 0; k < sv->count; k++) {
-    r = ps3mapi_set_proc_mem(pid, (uint64_t)sv->opd_addr[k], &sv->orig_entry[k], 4u);
-    if (r == 0) {
-      restored++;
-    } else {
-      xlog_code("mem-spoof: restore OPD failed", r);
+  for (i = 0; i < (PS3MAPI_MAX_PROC * 4); i++) {
+    uint32_t cur_entry = 0;
+    int32_t r;
+
+    if (s_spoof_recs[i].pid != pid || s_spoof_recs[i].opd_addr == 0) {
+      continue;
+    }
+    r = ps3mapi_get_proc_mem(pid, (uint64_t)s_spoof_recs[i].opd_addr, &cur_entry, 4u);
+    if (r < 0 || cur_entry == s_spoof_recs[i].stub_entry) {
+      return 1; /* fail closed on read error, or stub is still live */
     }
   }
-  xlog_proc("mem-spoof: restored OPDs in", name, pid);
-  spoof_save_forget(pid);
-  return restored > 0 ? 0 : -1;
+  return 0;
+}
+
+static int32_t spoof_rec_matches_stub(uint32_t pid, uint32_t opd_addr, uint32_t cur_entry) {
+  int32_t i;
+
+  for (i = 0; i < (PS3MAPI_MAX_PROC * 4); i++) {
+    if (s_spoof_recs[i].pid == pid && s_spoof_recs[i].opd_addr == opd_addr &&
+        s_spoof_recs[i].stub_entry == cur_entry) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void spoof_rec_add(uint32_t pid, uint32_t opd_addr, uint32_t orig_entry, uint32_t stub_entry) {
+  int32_t i, free_idx = -1;
+
+  for (i = 0; i < (PS3MAPI_MAX_PROC * 4); i++) {
+    if (s_spoof_recs[i].pid == pid && s_spoof_recs[i].opd_addr == opd_addr) {
+      if (orig_entry != s_spoof_recs[i].stub_entry) {
+        s_spoof_recs[i].orig_entry = orig_entry;
+      }
+      s_spoof_recs[i].stub_entry = stub_entry;
+      return;
+    }
+    if (free_idx < 0 && s_spoof_recs[i].pid == 0) {
+      free_idx = i;
+    }
+  }
+  if (free_idx >= 0) {
+    s_spoof_recs[free_idx].pid = pid;
+    s_spoof_recs[free_idx].opd_addr = opd_addr;
+    s_spoof_recs[free_idx].orig_entry = orig_entry;
+    s_spoof_recs[free_idx].stub_entry = stub_entry;
+  }
+}
+
+static int32_t mem_unspoof_process(uint32_t pid) {
+  int32_t i;
+  int32_t found = 0;
+  int32_t restored = 0;
+  int32_t skipped_modified = 0;
+  int32_t first_err = 0;
+
+  for (i = 0; i < (PS3MAPI_MAX_PROC * 4); i++) {
+    uint32_t cur_entry = 0;
+    int32_t r;
+
+    if (s_spoof_recs[i].pid != pid || s_spoof_recs[i].opd_addr == 0) {
+      continue;
+    }
+    found++;
+    r = ps3mapi_get_proc_mem(pid, (uint64_t)s_spoof_recs[i].opd_addr, &cur_entry, 4u);
+    if (r < 0) {
+      if (first_err == 0) {
+        first_err = r;
+      }
+      continue;
+    }
+    if (cur_entry != s_spoof_recs[i].stub_entry) {
+      // Fail closed: do not overwrite an OPD modified after spoofing.
+      xlog_addr("mem-spoof: OPD modified externally, skipping restore at", s_spoof_recs[i].opd_addr);
+      memset(&s_spoof_recs[i], 0, sizeof(s_spoof_recs[i]));
+      skipped_modified++;
+      continue;
+    }
+    r = ps3mapi_set_proc_mem(pid, (uint64_t)s_spoof_recs[i].opd_addr, &s_spoof_recs[i].orig_entry, 4u);
+    if (r < 0) {
+      if (first_err == 0) {
+        first_err = r;
+      }
+      continue;
+    }
+    xlog_addr("mem-spoof: restored OPD at", s_spoof_recs[i].opd_addr);
+    memset(&s_spoof_recs[i], 0, sizeof(s_spoof_recs[i]));
+    restored++;
+  }
+  if (found == 0) {
+    return -1;
+  }
+  if (first_err < 0) {
+    return first_err;
+  }
+  if (restored > 0 && skipped_modified > 0) {
+    return 1;
+  }
+  return (restored > 0) ? 0 : -1;
 }
 
 static int32_t mem_spoof_process(uint32_t pid, const char *name) {
@@ -2461,8 +2874,8 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
   uint32_t cave, cave_words, cursor;
   uint32_t stub_buf[128]; // max 512 bytes
   uint32_t patched_any = 0;
-  spoof_save_t *sv;
-  int32_t r;
+  spoof_scratch_t *sc = NULL;
+  int32_t r, rc = -2;
 
   opd_info2 = (uint32_t *)getNIDfunc("sys_io", 0xA703A51DU, 0); /* cellPadGetInfo2 */
   if (opd_info2 == NULL) {
@@ -2482,25 +2895,35 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
   memcpy(sig_info2, (const void *)(uintptr_t)vsh_info2, sizeof(sig_info2));
   memcpy(sig_extra, (const void *)(uintptr_t)vsh_extra, sizeof(sig_extra));
 
+  sc = (spoof_scratch_t *)_malloc(sizeof(spoof_scratch_t));
+  if (sc == NULL) {
+    xlog("mem-spoof: scratch alloc failed");
+    return -1;
+  }
+
   uint32_t libio_text_base = 0, libio_text_end = 0;
   uint32_t libio_data_base = 0, libio_data_end = 0;
   n_info = 0;
   n_extra = 0;
 
-  if (find_libio_segments(pid, &libio_text_base, &libio_text_end,
+  // Fast path #1: PS3MAPI 0x0048 libio.sprx segment lookup
+  if (find_libio_segments(sc, pid, &libio_text_base, &libio_text_end,
                           &libio_data_base, &libio_data_end) == 0) {
-    scan_func_range(pid, libio_text_base, libio_text_end,
-                    sig_info2, 8u, info_funcs, 4u, &n_info, 0);
+    scan_func_range(sc, pid, libio_text_base, libio_text_end,
+                    sig_info2, 8u, info_funcs, 4u, &n_info, 0, 0, 0);
     if (n_info > 0) {
-      scan_func_range(pid, libio_text_base, libio_text_end,
-                      sig_extra, 8u, extra_funcs, 8u, &n_extra, 0);
+      scan_func_range(sc, pid, libio_text_base, libio_text_end,
+                      sig_extra, 8u, extra_funcs, 8u, &n_extra, 0, 0, 0);
     }
   }
+  // Fallback #2: full EBOOT/PRX/low/relaxed OPD-verified scan
   if (n_info == 0) {
-    n_info = find_game_funcs(pid, vsh_info2, sig_info2, 8u, info_funcs, 4u);
+    n_info = find_game_funcs(sc, pid, vsh_info2, sig_info2, 8u, info_funcs, 4u);
     if (n_info > 0) {
-      n_extra = find_game_funcs(pid, info_funcs[0], sig_extra, 8u, extra_funcs, 8u);
+      n_extra = find_game_funcs(sc, pid, info_funcs[0], sig_extra, 8u, extra_funcs, 8u);
     }
+  } else if (n_extra == 0) {
+    n_extra = find_game_funcs(sc, pid, info_funcs[0], sig_extra, 8u, extra_funcs, 8u);
   }
   if (n_info == 0) {
     xlog_proc("mem-spoof: cellPadGetInfo2 not found in", name, pid);
@@ -2508,40 +2931,46 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
     xlog_addr("mem-spoof: sig[1]", sig_info2[1]);
     xlog_addr("mem-spoof: sig[2]", sig_info2[2]);
     xlog_addr("mem-spoof: sig[3]", sig_info2[3]);
-    return -2;
+    rc = -2;
+    goto cleanup;
   }
   xlog_code("mem-spoof: info matches found", (int32_t)n_info);
   xlog_code("mem-spoof: extra matches found", (int32_t)n_extra);
 
   cave_words = 92u; // 2 * 34 (info) + 24 (extra) = 368 bytes
-  cave = find_eboot_cave(pid, cave_words * 4u);
+  cave = spoof_cave_lookup(pid, cave_words);
+  if (cave == 0) {
+    cave = find_eboot_cave(sc, pid, cave_words * 4u);
+  }
   if (cave == 0) {
     cave_words = 34u; // minimum: 136 bytes for one info hook
-    cave = find_eboot_cave(pid, cave_words * 4u);
+    cave = spoof_cave_lookup(pid, cave_words);
+    if (cave == 0) {
+      cave = find_eboot_cave(sc, pid, cave_words * 4u);
+    }
   }
   if (cave == 0) {
     xlog_proc("mem-spoof: no EBOOT .text cave found in", name, pid);
-    return -2;
+    rc = -2;
+    goto cleanup;
   }
+  spoof_cave_store(pid, cave, cave_words);
   xlog_addr("mem-spoof: using EBOOT cave at", cave);
 
   memset(stub_buf, 0, sizeof(stub_buf));
   cursor = 0;
-  sv = spoof_save_slot(pid, 1);
-  if (sv != NULL) {
-    sv->count = 0;
-  }
 
   // Patch OPDs for all matched info functions (cellPadPeriphGetInfo + cellPadGetInfo2)
   for (k = 0; k < n_info; k++) {
     uint32_t opd_addr = (libio_data_base != 0)
-                          ? find_opd_entry_range(pid, libio_data_base, libio_data_end, info_funcs[k])
+                          ? scan_opd_range(sc, pid, info_funcs[k], libio_data_base, libio_data_end, 0)
                           : 0;
-    if (opd_addr == 0) {
-      opd_addr = find_opd_entry(pid, info_funcs[k]);
-    }
+    uint32_t orig_entry = 0;
     uint32_t stub_addr;
     uint32_t words;
+    if (opd_addr == 0) {
+      opd_addr = find_opd_entry(sc, pid, info_funcs[k]);
+    }
     if (opd_addr == 0) {
       xlog_addr("mem-spoof: info OPD not found for", info_funcs[k]);
       continue;
@@ -2551,19 +2980,27 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
     }
     stub_addr = cave + cursor * 4u;
     words = emit_getinfo2_opd_stub(&stub_buf[cursor], info_funcs[k]);
+    if ((r = ps3mapi_get_proc_mem(pid, (uint64_t)opd_addr, &orig_entry, 4u)) < 0) {
+      xlog_code("mem-spoof: GET_PROC_MEM OPD failed", r);
+      rc = r;
+      goto cleanup;
+    }
+    if (spoof_rec_matches_stub(pid, opd_addr, orig_entry)) {
+      cursor += words;
+      patched_any = 1;
+      continue;
+    }
     if ((r = ps3mapi_set_proc_mem(pid, (uint64_t)stub_addr, &stub_buf[cursor], words * 4u)) < 0) {
       xlog_code("mem-spoof: SET_PROC_MEM stub failed", r);
-      return r;
+      rc = r;
+      goto cleanup;
     }
     if ((r = ps3mapi_set_proc_mem(pid, (uint64_t)opd_addr, &stub_addr, 4u)) < 0) {
       xlog_code("mem-spoof: SET_PROC_MEM OPD failed", r);
-      return r;
+      rc = r;
+      goto cleanup;
     }
-    if (sv != NULL && sv->count < SPOOF_MAX_SAVED_OPDS) {
-      sv->opd_addr[sv->count] = opd_addr;
-      sv->orig_entry[sv->count] = info_funcs[k];
-      sv->count++;
-    }
+    spoof_rec_add(pid, opd_addr, orig_entry, stub_addr);
     xlog_addr("mem-spoof: patched info OPD at", opd_addr);
     xlog_addr("mem-spoof: -> stub at", stub_addr);
     cursor += words;
@@ -2573,7 +3010,7 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
   // Patch OPD for cellPadGetDataExtra (first match with li r7, 0 = 0x38E00000)
   for (k = 0; k < n_extra; k++) {
     uint32_t body[32];
-    uint32_t w, is_extra = 0, opd_addr, stub_addr, words;
+    uint32_t w, is_extra = 0, opd_addr, orig_entry = 0, stub_addr, words;
     if (ps3mapi_get_proc_mem(pid, (uint64_t)extra_funcs[k], body, sizeof(body)) == 0) {
       for (w = 16u; w < 30u; w++) {
         if (body[w] == 0x38E00000u) {
@@ -2586,34 +3023,36 @@ static int32_t mem_spoof_process(uint32_t pid, const char *name) {
       continue;
     }
     opd_addr = (libio_data_base != 0)
-                 ? find_opd_entry_range(pid, libio_data_base, libio_data_end, extra_funcs[k])
+                 ? scan_opd_range(sc, pid, extra_funcs[k], libio_data_base, libio_data_end, 0)
                  : 0;
     if (opd_addr == 0) {
-      opd_addr = find_opd_entry(pid, extra_funcs[k]);
+      opd_addr = find_opd_entry(sc, pid, extra_funcs[k]);
     }
     if (opd_addr == 0 || cursor + 24u > cave_words) {
       break;
     }
     stub_addr = cave + cursor * 4u;
     words = emit_getdataextra_opd_stub(&stub_buf[cursor], extra_funcs[k]);
-    if ((r = ps3mapi_set_proc_mem(pid, (uint64_t)stub_addr, &stub_buf[cursor], words * 4u)) == 0 &&
-        (r = ps3mapi_set_proc_mem(pid, (uint64_t)opd_addr, &stub_addr, 4u)) == 0) {
-      if (sv != NULL && sv->count < SPOOF_MAX_SAVED_OPDS) {
-        sv->opd_addr[sv->count] = opd_addr;
-        sv->orig_entry[sv->count] = extra_funcs[k];
-        sv->count++;
+    if (ps3mapi_get_proc_mem(pid, (uint64_t)opd_addr, &orig_entry, 4u) == 0) {
+      if (spoof_rec_matches_stub(pid, opd_addr, orig_entry)) {
+        patched_any = 1;
+      } else if ((r = ps3mapi_set_proc_mem(pid, (uint64_t)stub_addr, &stub_buf[cursor], words * 4u)) == 0 &&
+                 (r = ps3mapi_set_proc_mem(pid, (uint64_t)opd_addr, &stub_addr, 4u)) == 0) {
+        spoof_rec_add(pid, opd_addr, orig_entry, stub_addr);
+        xlog_addr("mem-spoof: patched extra OPD at", opd_addr);
+        cursor += words;
+        patched_any = 1;
       }
-      xlog_addr("mem-spoof: patched extra OPD at", opd_addr);
-      cursor += words;
-      patched_any = 1;
     }
     break;
   }
 
-  if (!patched_any && sv != NULL) {
-    spoof_save_forget(pid);
+  rc = patched_any ? 0 : -2;
+cleanup:
+  if (sc != NULL) {
+    _free(sc);
   }
-  return patched_any ? 0 : -2;
+  return rc;
 }
 
 static int32_t pid_in_list(uint32_t pid, const uint32_t *pids) {
@@ -2628,6 +3067,35 @@ static int32_t pid_in_list(uint32_t pid, const uint32_t *pids) {
 }
 
 static uint32_t spoof_failed_pids[PS3MAPI_MAX_PROC];
+static uint32_t spoof_manual_off_pids[PS3MAPI_MAX_PROC];
+
+static int32_t is_spoof_manual_off(uint32_t pid) {
+  return pid_in_list(pid, spoof_manual_off_pids);
+}
+
+static void mark_spoof_manual_off(uint32_t pid) {
+  int32_t i;
+
+  if (is_spoof_manual_off(pid)) {
+    return;
+  }
+  for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
+    if (spoof_manual_off_pids[i] == 0) {
+      spoof_manual_off_pids[i] = pid;
+      return;
+    }
+  }
+}
+
+static void clear_spoof_manual_off(uint32_t pid) {
+  int32_t i;
+
+  for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
+    if (spoof_manual_off_pids[i] == pid) {
+      spoof_manual_off_pids[i] = 0;
+    }
+  }
+}
 
 static int32_t already_spoof_failed(uint32_t pid) {
   return pid_in_list(pid, spoof_failed_pids);
@@ -2682,64 +3150,47 @@ static void mark_injected(uint32_t pid) {
   }
 }
 
-// Record that pid was seen alive this poll and return its consecutive-seen age
-// (capped at the settle threshold), adding it to the pending table on first
-// sight. Returns 0 if the table is full - an untracked candidate is treated as
-// not-yet-settled and therefore not injected, which fails safe.
-static int32_t pending_age_bump(uint32_t pid) {
-  int32_t i, free = -1;
-
-  for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
-    if (pending_pids[i] == pid) {
-      if (pending_age[i] < XPAD_INJECT_SETTLE_POLLS) {
-        pending_age[i]++;
-      }
-      return pending_age[i];
-    }
-    if (free < 0 && pending_pids[i] == 0) {
-      free = i;
-    }
-  }
-  if (free >= 0) {
-    pending_pids[free] = pid;
-    pending_age[free] = 1;
-    return 1;
-  }
-  return 0;
-}
-
-static void pending_forget(uint32_t pid) {
-  int32_t i;
-
-  for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
-    if (pending_pids[i] == pid) {
-      pending_pids[i] = 0;
-      pending_age[i] = 0;
-      return;
-    }
-  }
+static void clear_all_spoof_pid_tables(void) {
+  g_active_game_pid = 0;
+  memset(injected_pids, 0, sizeof(injected_pids));
+  memset(spoof_failed_pids, 0, sizeof(spoof_failed_pids));
+  memset(spoof_manual_off_pids, 0, sizeof(spoof_manual_off_pids));
+  memset(s_spoof_caves, 0, sizeof(s_spoof_caves));
+  memset(s_spoof_recs, 0, sizeof(s_spoof_recs));
 }
 
 static void try_auto_inject(void) {
   uint32_t pids[PS3MAPI_MAX_PROC];
   char name[256]; // generous: PS3MAPI writes the process self-path here
-  int32_t i, r, age;
-  uint8_t manual_req = g_manual_spoof_req;
+  int32_t i, r;
+  uint32_t found_game_pid = 0;
+  uint8_t manual_req;
+  uint8_t auto_req;
 
   if (ps3mapi_disabled) {
     return;
   }
-  /* When both auto-spoof and auto-inject are off (the safe default for
-     Evilnat CFW + Cobra NTFS), issue zero PS3MAPI syscalls until the user
-     explicitly presses Capture in-game. */
-  if (!auto_spoof_enabled && !auto_inject_prx_enabled && !manual_req) {
+  manual_req = g_manual_spoof_req;
+  auto_req = g_auto_spoof_req;
+
+  /* Strictly one-shot: issue zero PS3MAPI syscalls unless explicitly triggered
+     by manual Capture/combo or the >= 25 s post-boot one-shot AUTO trigger. */
+  if (!manual_req && !auto_req) {
     return;
   }
+  if (manual_req) {
+    g_manual_spoof_req = 0;
+  }
+  if (auto_req) {
+    g_auto_spoof_req = 0;
+  }
+  __asm__ __volatile__("sync" ::: "memory");
 
   if ((r = ps3mapi_get_all_pids(pids)) < 0) {
     if (is_syscall_disabled(r)) {
       xlog("auto-inject: Syscall 8 / PS3MAPI disabled or unavailable (stealth mode / HEN), disabling auto-inject");
       ps3mapi_disabled = 1;
+      g_active_game_pid = 0;
       return;
     }
     if (inject_log_budget > 0) {
@@ -2753,22 +3204,25 @@ static void try_auto_inject(void) {
   // can be injected again next time
   for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
     if (injected_pids[i] != 0 && !pid_in_list(injected_pids[i], pids)) {
-      spoof_save_forget(injected_pids[i]);
       injected_pids[i] = 0;
-    }
-    // a candidate that exited before it settled (e.g. multiMAN's prepNTFS /
-    // RELOAD loader helpers) drops out of the pending table, and a reused pid
-    // restarts its settle window from scratch
-    if (pending_pids[i] != 0 && !pid_in_list(pending_pids[i], pids)) {
-      pending_pids[i] = 0;
-      pending_age[i] = 0;
     }
     if (spoof_failed_pids[i] != 0 && !pid_in_list(spoof_failed_pids[i], pids)) {
       spoof_failed_pids[i] = 0;
     }
+    if (spoof_manual_off_pids[i] != 0 && !pid_in_list(spoof_manual_off_pids[i], pids)) {
+      spoof_manual_off_pids[i] = 0;
+    }
+    if (s_spoof_caves[i].pid != 0 && !pid_in_list(s_spoof_caves[i].pid, pids)) {
+      s_spoof_caves[i].pid = 0;
+      s_spoof_caves[i].cave_addr = 0;
+      s_spoof_caves[i].cave_words = 0;
+    }
   }
-
-  uint32_t found_game_pid = 0;
+  for (i = 0; i < (PS3MAPI_MAX_PROC * 4); i++) {
+    if (s_spoof_recs[i].pid != 0 && !pid_in_list(s_spoof_recs[i].pid, pids)) {
+      memset(&s_spoof_recs[i], 0, sizeof(s_spoof_recs[i]));
+    }
+  }
 
   for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
     if (pids[i] == 0) {
@@ -2784,38 +3238,8 @@ static void try_auto_inject(void) {
       continue;
     }
     found_game_pid = pids[i];
-    if (!auto_spoof_enabled && !auto_inject_prx_enabled) {
+    if (!auto_req || manual_req) {
       continue;
-    }
-    // Do NOT inject a process the first time we see it. Injecting into a game
-    // that is still booting hangs the kernel prx loader (the launch freeze -
-    // see the XPAD_AUTO_INJECT note above). Age the candidate instead and only
-    // inject once it has stayed alive long enough to have finished booting.
-    age = pending_age_bump(pids[i]);
-    if (age < XPAD_INJECT_SETTLE_POLLS) {
-      continue;
-    }
-    if (auto_spoof_enabled) {
-      if (inject_log_budget > 0) {
-        inject_log_budget--;
-        xlog_proc("mem-spoof: patching DS3 spoof in", name, pids[i]);
-      }
-      r = mem_spoof_process(pids[i], name);
-      if ((uint32_t)r == 0x80010003u) {
-        xlog("mem-spoof: Syscall 8 / PS3MAPI disabled, disabling");
-        ps3mapi_disabled = 1;
-        g_active_game_pid = 0;
-        return;
-      }
-      if (r == 0) {
-        mark_injected(pids[i]);
-        pending_forget(pids[i]);
-        show_msg((char *)"XPAD: DS3 Spoof Active");
-      } else if (r == -2) {
-        mark_spoof_failed(pids[i]);
-        pending_forget(pids[i]);
-        show_msg((char *)"XPAD: DS3 Spoof Failed");
-      }
     }
     if (auto_inject_prx_enabled) {
       if (inject_log_budget > 0) {
@@ -2832,7 +3256,6 @@ static void try_auto_inject(void) {
       }
       if (r >= 0) {
         mark_injected(pids[i]);
-        pending_forget(pids[i]); // settled and injected: stop tracking it
         if (inject_log_budget > 0) {
           inject_log_budget--;
           xlog_proc("auto-inject: loaded xpad_game.sprx OK into", name, pids[i]);
@@ -2845,31 +3268,51 @@ static void try_auto_inject(void) {
   }
   g_active_game_pid = found_game_pid;
 
-  if (g_manual_spoof_req) {
-    uint64_t now_u = time_now_usec();
-    g_manual_spoof_req = 0;
-    __asm__ __volatile__("sync" ::: "memory");
-    if (g_last_manual_spoof_usec != 0 && (now_u - g_last_manual_spoof_usec) < 5000000ULL) {
-      xlog("mem-spoof: ignoring repeated Capture trigger (5s cooldown)");
-    } else if (found_game_pid != 0) {
-      g_last_manual_spoof_usec = now_u;
-      ps3mapi_get_proc_name(found_game_pid, name);
-      name[sizeof(name) - 1] = 0;
-      if (already_injected(found_game_pid)) {
-        r = mem_unspoof_process(found_game_pid, name);
+  if (manual_req) {
+    if (found_game_pid != 0) {
+      if (spoof_rec_has_pid(found_game_pid) && !spoof_rec_any_live_in_mem(found_game_pid)) {
+        spoof_rec_clear_pid(found_game_pid);
+        forget_injected(found_game_pid);
+      }
+      if (spoof_rec_has_pid(found_game_pid)) {
+        ps3mapi_get_proc_name(found_game_pid, name);
+        name[sizeof(name) - 1] = 0;
+        xlog_proc("mem-spoof: manual disable trigger in", name, found_game_pid);
+        r = mem_unspoof_process(found_game_pid);
+        if ((uint32_t)r == 0x80010003u) {
+          xlog("mem-spoof: Syscall 8 / PS3MAPI disabled during restore, disabling");
+          ps3mapi_disabled = 1;
+          g_active_game_pid = 0;
+          return;
+        }
         if (r == 0) {
           forget_injected(found_game_pid);
+          mark_spoof_manual_off(found_game_pid);
           show_msg((char *)"XPAD: DS3 Spoof Disabled");
+        } else if (r == 1) {
+          forget_injected(found_game_pid);
+          mark_spoof_manual_off(found_game_pid);
+          show_msg((char *)"XPAD: DS3 Spoof Partial Restore");
         } else {
-          show_msg((char *)"XPAD: DS3 Spoof Already Active");
+          show_msg((char *)"XPAD: DS3 Spoof Disable Failed");
         }
+      } else if (already_injected(found_game_pid)) {
+        show_msg((char *)"XPAD: DS3 Spoof Already Active");
       } else {
+        clear_spoof_manual_off(found_game_pid);
         clear_spoof_failed(found_game_pid);
-        xlog_proc("mem-spoof: manual Capture trigger in", name, found_game_pid);
+        ps3mapi_get_proc_name(found_game_pid, name);
+        name[sizeof(name) - 1] = 0;
+        xlog_proc("mem-spoof: manual DS3 spoof trigger in", name, found_game_pid);
         r = mem_spoof_process(found_game_pid, name);
+        if ((uint32_t)r == 0x80010003u) {
+          xlog("mem-spoof: Syscall 8 / PS3MAPI disabled, disabling");
+          ps3mapi_disabled = 1;
+          g_active_game_pid = 0;
+          return;
+        }
         if (r == 0) {
           mark_injected(found_game_pid);
-          pending_forget(found_game_pid);
           show_msg((char *)"XPAD: DS3 Spoof Active!");
         } else {
           if (r == -2) {
@@ -2882,19 +3325,8 @@ static void try_auto_inject(void) {
   }
 }
 
-// Auto-injection is enabled only when the user has created the opt-in file
-// (see the LOADER-WEDGE FIX note above). Existence is the whole switch; the
-// content is ignored.
-static int32_t auto_spoof_opted_in(void) {
-  int32_t fd;
-
-  if (cellFsOpen(XPAD_AUTO_SPOOF_OPT_IN_PATH, CELL_FS_O_RDONLY, &fd, NULL, 0) != CELL_FS_SUCCEEDED) {
-    return 0;
-  }
-  cellFsClose(fd);
-  return 1;
-}
-
+// Auto-injection of xpad_game.sprx is enabled only when the user creates the
+// opt-in file. Existence is the whole switch; content is ignored.
 static int32_t auto_inject_opted_in(void) {
   int32_t fd;
 
@@ -2913,18 +3345,13 @@ static int32_t auto_inject_opted_in(void) {
 // untouched. On a normal shutdown the thread notices 'running' going to 0
 // within one sleep period and exits; xpadd_stop_thread joins it.
 static void inject_thread(uint64_t arg) {
-  int32_t t;
   (void)arg;
-  while (running && !ps3mapi_disabled) {
-    for (t = 0; t < 10 && running && !ps3mapi_disabled && !g_manual_spoof_req; t++) {
-      sys_timer_usleep(200000);
-    }
-    if (!running || ps3mapi_disabled) {
-      break;
-    }
+  while (running && !ps3mapi_disabled && (g_manual_spoof_req || g_auto_spoof_req)) {
     try_auto_inject();
   }
   g_active_game_pid = 0;
+  __asm__ __volatile__("lwsync" ::: "memory");
+  g_inject_thread_exited = 1;
   sys_ppu_thread_exit(0);
 }
 #endif // XPAD_AUTO_INJECT
@@ -2938,8 +3365,18 @@ void usb_done_cb(int32_t result, int32_t count, void *arg) {
     return;
   }
   if (result != CELL_OK && !unit->closing) {
-    unit->pending_out_err_code = result;
-    unit->pending_out_err = 1;
+    if (result == CELL_USBD_ERROR_NOT_INITIALIZED) {
+      if (unit->rumble_err_logged < RUMBLE_ERR_LOG_CAP && unit->dbg_err_count < 5) {
+        unit->rumble_err_logged++;
+        unit->dbg_err_count++;
+        unit->pending_out_err_code = result;
+        unit->pending_out_err = 1;
+      }
+    } else if (unit->dbg_err_count < 5) {
+      unit->dbg_err_count++;
+      unit->pending_out_err_code = result;
+      unit->pending_out_err = 1;
+    }
   }
   unit->out_busy = 0;
   unit->pending--;
@@ -2960,7 +3397,14 @@ static int32_t write_xpad(XPAD_UNIT_t *unit, uint8_t *data, int32_t len) {
   }
 
   if (len > XPAD_OUT_LEN) {
-    xlog_code("write_xpad failed: len > XPAD_OUT_LEN", len);
+    if (lock_safe(unit->rb_mutex) == CELL_OK) {
+      if (unit->dbg_err_count < 5) {
+        unit->dbg_err_count++;
+        unit->pending_out_err_code = len;
+        unit->pending_out_err = 1;
+      }
+      (void)unlock_safe(unit->rb_mutex);
+    }
     return(-1);
   }
   if (lock_safe(unit->rb_mutex) != CELL_OK) {
@@ -2980,11 +3424,19 @@ static int32_t write_xpad(XPAD_UNIT_t *unit, uint8_t *data, int32_t len) {
     if (lock_safe(unit->rb_mutex) == CELL_OK) {
       unit->out_busy = 0;
       unit->pending--;
+      if (r == CELL_USBD_ERROR_NOT_INITIALIZED) {
+        if (unit->rumble_err_logged < RUMBLE_ERR_LOG_CAP && unit->dbg_err_count < 5) {
+          unit->rumble_err_logged++;
+          unit->dbg_err_count++;
+          unit->pending_out_err_code = r;
+          unit->pending_out_err = 1;
+        }
+      } else if (unit->dbg_err_count < 5) {
+        unit->dbg_err_count++;
+        unit->pending_out_err_code = r;
+        unit->pending_out_err = 1;
+      }
       (void)unlock_safe(unit->rb_mutex);
-    }
-    if (unit->dbg_err_count < 5) {
-      unit->dbg_err_count++;
-      xlog_dev("LED/rumble transfer submit failed for", unit->vid, unit->pid, r);
     }
   }
   return(r);
@@ -3141,15 +3593,19 @@ static int32_t xpad_probe(int32_t dev_id) {
   // make sure product id and vendor id are valid
   idVendor = SWAP16(ddesc->idVendor);
   idProduct = SWAP16(ddesc->idProduct);
+  {
+    uint8_t oxt = 0;
+    if (extra_override_xtype(idVendor, idProduct, &oxt)) {
+      if (oxt == XTYPE_XBOX360) {
+        xlog_dev("probe matched (wired, devices.txt)", idVendor, idProduct, 0);
+        return(CELL_USBD_PROBE_SUCCEEDED);
+      }
+      return(CELL_USBD_PROBE_FAILED);
+    }
+  }
   for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
     if (xpad_info[i].vid == idVendor && xpad_info[i].pid == idProduct) {
       xlog_dev("probe matched (wired)", idVendor, idProduct, 0);
-      return(CELL_USBD_PROBE_SUCCEEDED);
-    }
-  }
-  for (i = 0; i < (uint32_t)extra_count; i++) {
-    if (extra_info[i].xtype == XTYPE_XBOX360 && extra_info[i].vid == idVendor && extra_info[i].pid == idProduct) {
-      xlog_dev("probe matched (wired, devices.txt)", idVendor, idProduct, 0);
       return(CELL_USBD_PROBE_SUCCEEDED);
     }
   }
@@ -3218,17 +3674,23 @@ static int32_t xpad_attach(int32_t dev_id) {
     // no XInput interface advertised; fall back to the first interface
     // (the pre-scan behavior, minus the hard 0x81 requirement)
     if (first_if != NULL) {
-      char dbg[128], *m = dbg;
+      char dbg[160], *m = dbg;
       m = append_str(m, "attach: no XInput class interface found, falling back to first interface (cls 0x");
-      m = append_hex16(m, first_if->bInterfaceClass);
+      m = append_hex8(m, first_if->bInterfaceClass);
       m = append_str(m, " sub 0x");
-      m = append_hex16(m, USB_IF_SUBCLASS(first_if));
+      m = append_hex8(m, USB_IF_SUBCLASS(first_if));
       m = append_str(m, " proto 0x");
-      m = append_hex16(m, first_if->bInterfaceProtocol);
+      m = append_hex8(m, first_if->bInterfaceProtocol);
       m = append_str(m, ")");
       xlog(dbg);
     } else {
-      xlog("attach: no XInput class interface found, falling back to first interface");
+      xlog("attach: no XInput class interface found, no first interface");
+    }
+    // 2DC8:3109 without an XInput class triple (0xFF/0x5D/0x01) + interrupt IN
+    // must not steal a pad slot with a dead interface.
+    if (idVendor == 0x2DC8 && idProduct == 0x3109) {
+      xlog_dev("attach failed: refusing non-XInput fallback for", idVendor, idProduct, 0);
+      return(CELL_USBD_ATTACH_FAILED);
     }
     xin_if = first_if;
     ep_in = first_in;
@@ -3368,7 +3830,7 @@ static inline uint16_t xpad_invert_axis_u8(uint8_t hi_byte) {
   return (inv > 255U) ? 255U : inv;
 }
 
-static void xpad_parse_common_report(int32_t id, const uint8_t *pkt) {
+static void xpad_parse_common_report(XPAD_UNIT_t *unit, int32_t id, const uint8_t *pkt) {
   uint16_t *digit0, *digit1, *digit2,
            *analog_rx, *analog_ry, *analog_lx, *analog_ly,
            *press_l2, *press_r2, *press_l1, *press_r1,
@@ -3381,6 +3843,8 @@ static void xpad_parse_common_report(int32_t id, const uint8_t *pkt) {
   buttons = (uint16_t)(((uint16_t)pkt[2] << 8) | (uint16_t)pkt[3]);
   trigL = pkt[4];
   trigR = pkt[5];
+
+  unit_handle_spoof_combo(unit, ((buttons & btnStart) && (buttons & btnBack) && (buttons & btnHatRight)) ? 1 : 0);
 
   memset(&data, 0, sizeof(CellPadData));
   data.len = 24;
@@ -3457,11 +3921,14 @@ static void xpad_parse_common_report(int32_t id, const uint8_t *pkt) {
   *analog_ry = xpad_invert_axis_u8(pkt[13]);
 
   // send pad data to virtual pad
+  if ((*digit1 | *digit2) != 0) {
+    g_pad_btn_pulse = 1;
+  }
   cellPadLddDataInsert(handle[id], &data);
 }
 
-static void xpad_read_report(int32_t id, uint8_t *readBuf) {
-  xpad_parse_common_report(id, readBuf);
+static void xpad_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf) {
+  xpad_parse_common_report(unit, id, readBuf);
 }
 
 static int32_t xpad_read_input(XPAD_UNIT_t *unit, void *data) {
@@ -3495,7 +3962,7 @@ static int32_t xpad_read_input(XPAD_UNIT_t *unit, void *data) {
   // parse outside the ring-buffer lock so USB completion callbacks
   // are never blocked on cellPadLddDataInsert()
   if (have_report && unit->number >= 0 && handle[unit->number] >= 0) {
-    xpad_read_report(unit->number, p);
+    xpad_read_report(unit, unit->number, p);
   }
   return(0);
 }
@@ -3511,15 +3978,33 @@ static int32_t xpad_set_led(XPAD_UNIT_t *unit, uint8_t led) {
 
 static int32_t xpad_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval) {
   xpad_ui_config_t *cfg = xmb_ui_get_config();
-  if (cfg != NULL && !cfg->rumble_enabled) {
+  uint8_t cfg_enabled = (cfg == NULL || cfg->rumble_enabled) ? 1U : 0U;
+  uint8_t out[8] = {0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  int32_t r;
+
+  if (unit == NULL) {
+    return(CELL_OK);
+  }
+  if (!cfg_enabled) {
     lval = 0;
     rval = 0;
   }
-  uint8_t out[8] = {0x00, 0x08, 0x00, lval, rval, 0x00, 0x00, 0x00};
-
-  if (write_xpad(unit, out, 8) < 0) {
+  if (!swpro_should_send_rumble(unit, lval, rval, cfg_enabled)) {
+    return(CELL_OK);
+  }
+  out[3] = lval;
+  out[4] = rval;
+  r = write_xpad(unit, out, 8);
+  if (r == CELL_USBD_ERROR_NOT_INITIALIZED) {
+    rumble_record_not_init_err(unit);
     return(-1);
   }
+  if (r < 0) {
+    return(-1);
+  }
+  unit->rumble_err_count = 0;
+  unit->rumble_backoff_ticks = 0;
+  unit->rumble_was_nonzero = (uint8_t)(lval != 0 || rval != 0);
   return(CELL_OK);
 }
 // end of wired controller specific methods 
@@ -3625,13 +4110,14 @@ static int32_t xpadw_probe(int32_t dev_id) {
   // make sure product id and vendor id are valid
   idVendor = SWAP16(ddesc->idVendor);
   idProduct = SWAP16(ddesc->idProduct);
-  for (i = 0; i < MAX_XPADW_DEV_NUM; i++) {
-    if (xpadw_info[i].vid == idVendor && xpadw_info[i].pid == idProduct) {
-      return(CELL_USBD_PROBE_SUCCEEDED);
+  {
+    uint8_t oxt = 0;
+    if (extra_override_xtype(idVendor, idProduct, &oxt)) {
+      return((oxt == XTYPE_XBOX360W) ? CELL_USBD_PROBE_SUCCEEDED : CELL_USBD_PROBE_FAILED);
     }
   }
-  for (i = 0; i < (uint32_t)extra_count; i++) {
-    if (extra_info[i].xtype == XTYPE_XBOX360W && extra_info[i].vid == idVendor && extra_info[i].pid == idProduct) {
+  for (i = 0; i < MAX_XPADW_DEV_NUM; i++) {
+    if (xpadw_info[i].vid == idVendor && xpadw_info[i].pid == idProduct) {
       return(CELL_USBD_PROBE_SUCCEEDED);
     }
   }
@@ -3707,8 +4193,8 @@ static int32_t xpadw_detach_all(void) {
   return(CELL_USBD_DETACH_SUCCEEDED);
 }
 
-static void xpadw_read_report(int32_t id, uint8_t *readBuf) {
-  xpad_parse_common_report(id, readBuf + 4);
+static void xpadw_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf) {
+  xpad_parse_common_report(unit, id, readBuf + 4);
 }
 
 static int32_t xpadw_read_input(XPAD_UNIT_t *unit, void *data) {
@@ -3766,7 +4252,7 @@ static int32_t xpadw_read_input(XPAD_UNIT_t *unit, void *data) {
     }
   }
   if (have_report && unit->number >= 0 && handle[unit->number] >= 0) {
-    xpadw_read_report(unit->number, p);
+    xpadw_read_report(unit, unit->number, p);
   }
   return(0);
 }
@@ -3782,17 +4268,35 @@ static int32_t xpadw_set_led(XPAD_UNIT_t *unit, uint8_t led) {
 
 static int32_t xpadw_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval) {
   xpad_ui_config_t *cfg = xmb_ui_get_config();
-  if (cfg != NULL && !cfg->rumble_enabled) {
+  uint8_t cfg_enabled = (cfg == NULL || cfg->rumble_enabled) ? 1U : 0U;
+  // full 12-byte wireless rumble command, matching the Linux xpad driver and
+  // xboxdrv; a truncated payload leaves the motors unset on many receivers
+  uint8_t out[12] = {0x00, 0x01, 0x0f, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  int32_t r;
+
+  if (unit == NULL) {
+    return(CELL_OK);
+  }
+  if (!cfg_enabled) {
     lval = 0;
     rval = 0;
   }
-  // full 12-byte wireless rumble command, matching the Linux xpad driver and
-  // xboxdrv; a truncated payload leaves the motors unset on many receivers
-  uint8_t out[12] = {0x00, 0x01, 0x0f, 0xc0, 0x00, lval, rval, 0x00, 0x00, 0x00, 0x00, 0x00};
-
-  if (write_xpad(unit, out, 12) < 0) {
+  if (!swpro_should_send_rumble(unit, lval, rval, cfg_enabled)) {
+    return(CELL_OK);
+  }
+  out[5] = lval;
+  out[6] = rval;
+  r = write_xpad(unit, out, 12);
+  if (r == CELL_USBD_ERROR_NOT_INITIALIZED) {
+    rumble_record_not_init_err(unit);
     return(-1);
   }
+  if (r < 0) {
+    return(-1);
+  }
+  unit->rumble_err_count = 0;
+  unit->rumble_backoff_ticks = 0;
+  unit->rumble_was_nonzero = (uint8_t)(lval != 0 || rval != 0);
   return(CELL_OK);
 }
 // end of wireless controller specific methods
@@ -3819,9 +4323,7 @@ static int32_t swpro_send_subcommand(XPAD_UNIT_t *unit, uint8_t subcmd, uint8_t 
   unit->swpro_counter = (uint8_t)((unit->swpro_counter + 1) & 0x0F);
 
   r = write_xpad(unit, out, SWPRO_OUT_REPORT_LEN);
-  if (r < 0) {
-      xlog_code("Switch send_subcommand write_xpad failed", r);
-  }
+  (void)r;
   return(r);
 }
 
@@ -3836,19 +4338,25 @@ static int32_t swpro_probe(int32_t dev_id) {
   idVendor = SWAP16(ddesc->idVendor);
   idProduct = SWAP16(ddesc->idProduct);
 
+  {
+    uint8_t oxt = 0;
+    if (extra_override_xtype(idVendor, idProduct, &oxt)) {
+      if (oxt == XTYPE_SWITCH_PRO) {
+        xlog_dev("probe matched (Switch Pro, devices.txt)", idVendor, idProduct, 0);
+        return(CELL_USBD_PROBE_SUCCEEDED);
+      }
+      return(CELL_USBD_PROBE_FAILED);
+    }
+  }
   for (i = 0; i < MAX_SWITCH_DEV_NUM; i++) {
     if (switch_info[i].vid == idVendor && switch_info[i].pid == idProduct) {
       xlog_dev("probe matched (Switch Pro)", idVendor, idProduct, 0);
       return(CELL_USBD_PROBE_SUCCEEDED);
     }
   }
-  for (i = 0; i < (uint32_t)extra_count; i++) {
-    if (extra_info[i].xtype == XTYPE_SWITCH_PRO && extra_info[i].vid == idVendor && extra_info[i].pid == idProduct) {
-      xlog_dev("probe matched (Switch Pro, devices.txt)", idVendor, idProduct, 0);
-      return(CELL_USBD_PROBE_SUCCEEDED);
-    }
+  if (xpad_should_log_swpro_reject(idVendor)) {
+    xlog_dev("probe rejected: VID/PID not a Switch Pro pad", idVendor, idProduct, 0);
   }
-  xlog_dev("probe rejected: VID/PID not a Switch Pro pad", idVendor, idProduct, 0);
   return(CELL_USBD_PROBE_FAILED);
 }
 
@@ -4136,6 +4644,7 @@ static void swpro_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf, i
     /* Toggle XMB overlay in XMB, or hold Capture ~1s in-game to toggle DS3 spoof */
     swpro_handle_capture_btn_raw(unit, (btn_shared & SWPRO_BTN_CAPTURE) ? 1 : 0,
                                  readBuf[0], btn_right, btn_shared, btn_left);
+    unit_handle_spoof_combo(unit, ((btn_shared & SWPRO_BTN_PLUS) && (btn_shared & SWPRO_BTN_MINUS) && (btn_shared & SWPRO_BTN_RSTICK)) ? 1 : 0);
 
     uint16_t lx_12 = (uint16_t)readBuf[6] | ((uint16_t)(readBuf[7] & 0x0F) << 8);
     uint16_t ly_12 = (uint16_t)(readBuf[7] >> 4) | ((uint16_t)readBuf[8] << 4);
@@ -4341,6 +4850,7 @@ static void swpro_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf, i
 
     swpro_handle_capture_btn_raw(unit, (b & (1 << 13)) ? 1 : 0,
                                  readBuf[0], readBuf[1], readBuf[2], readBuf[3]);
+    unit_handle_spoof_combo(unit, ((b & (1 << 9)) && (b & (1 << 8)) && (b & (1 << 11))) ? 1 : 0);
 
     if (xmb_ui_is_open()) {
       uint32_t nav = 0;
@@ -4418,6 +4928,9 @@ static void swpro_read_report(XPAD_UNIT_t *unit, int32_t id, uint8_t *readBuf, i
     return;
   }
 
+  if ((*digit1 | *digit2) != 0) {
+    g_pad_btn_pulse = 1;
+  }
   cellPadLddDataInsert(handle[id], &data);
 }
 
@@ -4486,19 +4999,18 @@ static int32_t swpro_set_led(XPAD_UNIT_t *unit, uint8_t led) {
 static int32_t swpro_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval) {
   uint8_t out[SWPRO_OUT_REPORT_LEN];
   xpad_ui_config_t *cfg = xmb_ui_get_config();
+  uint8_t cfg_enabled = (cfg == NULL || cfg->rumble_enabled) ? 1U : 0U;
+  int32_t r;
 
-  if (unit == NULL || unit->closing || unit->swpro_state != SWPRO_STATE_DONE) {
+  if (unit == NULL || unit->swpro_state != SWPRO_STATE_DONE) {
     return(CELL_OK);
   }
-  if (!unit->is_bt && unit->o_pipe < 0) {
-    return(CELL_OK);
-  }
-  if (unit->rumble_err_backoff_ticks > 0) {
-    return(CELL_OK);
-  }
-  if (cfg != NULL && !cfg->rumble_enabled) {
+  if (!cfg_enabled) {
     lval = 0;
     rval = 0;
+  }
+  if (!swpro_should_send_rumble(unit, lval, rval, cfg_enabled)) {
+    return(CELL_OK);
   }
   unit->last_rumble_l = lval;
   unit->last_rumble_r = rval;
@@ -4536,25 +5048,17 @@ static int32_t swpro_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval) {
       memcpy(&out[6], &swpro_rumble_neutral[4], 4);
     }
   }
-  {
-    int32_t r = write_xpad(unit, out, 10);
-    if (r < 0) {
-      // Back off on USB errors (especially 0x80110001 during game launch / ISO
-      // mount) and defer HDD logging outside xpad_mutex so we never stall the
-      // poll thread or spam cellUsbdInterruptTransfer.
-      unit->rumble_err_backoff_ticks = (r == CELL_USBD_ERROR_NOT_INITIALIZED) ? 300U : 100U;
-      if (!unit->rumble_err_logged) {
-        unit->rumble_err_logged = 1;
-        if (lock_safe(unit->rb_mutex) == CELL_OK) {
-          unit->pending_out_err_code = r;
-          unit->pending_out_err = 1;
-          (void)unlock_safe(unit->rb_mutex);
-        }
-      }
-      return(-1);
-    }
-    unit->rumble_err_logged = 0;
+  r = write_xpad(unit, out, 10);
+  if (r == CELL_USBD_ERROR_NOT_INITIALIZED) {
+    rumble_record_not_init_err(unit);
+    return(-1);
   }
+  if (r < 0) {
+    return(-1);
+  }
+  unit->rumble_err_count = 0;
+  unit->rumble_backoff_ticks = 0;
+  unit->rumble_was_nonzero = (uint8_t)(lval != 0 || rval != 0);
   return(CELL_OK);
 }
 // end of Switch Pro controller specific methods
@@ -4738,43 +5242,44 @@ static int32_t register_one(const CellUsbdLddOps *ops_template, uint16_t vid, ui
   return(r);
 }
 
-// Register every built-in and user-supplied controller VID/PID with USBD.
+// Register built-in and user-supplied controller VID/PIDs with USBD.
 // Safe to call repeatedly: entries that already registered are skipped.
+// Order: btd_info (3) -> switch_info (1) -> extra_info (user/overrides) ->
+//        xpadw_info (2) -> top xpad_info, capped at XPAD_BUILTIN_LDD_BUDGET
+//        built-ins so ~6+ cellUsbd slots remain free (zero 0x801100FF).
 static int32_t register_devices(void) {
   int32_t r, i;
+  int32_t builtin_reg = 0;
 
-  // register Bluetooth Dongle device types FIRST
+  // 1. Bluetooth Dongle device types
   for (i = 0; i < MAX_BTD_DEV_NUM; i++) {
+    if (extra_override_xtype(btd_info[i].vid, btd_info[i].pid, NULL)) {
+      continue;
+    }
+    if (builtin_reg >= XPAD_BUILTIN_LDD_BUDGET) {
+      break;
+    }
     if ((r = register_one(&btd_ops, btd_info[i].vid, btd_info[i].pid, btd_info[i].name, &btd_lddreg[i])) != CELL_OK) {
       return(r);
     }
+    builtin_reg++;
   }
 
-  // register Nintendo Switch Pro device types FIRST: the LDD table has only
-  // ~22 slots and the wired Xbox table below has ~35 entries, so a Switch
-  // Pro pad registered after the Xbox table is silently dropped when the
-  // table fills. Putting it first guarantees a slot.
+  // 2. Nintendo Switch Pro device types
   for (i = 0; i < MAX_SWITCH_DEV_NUM; i++) {
+    if (extra_override_xtype(switch_info[i].vid, switch_info[i].pid, NULL)) {
+      continue;
+    }
+    if (builtin_reg >= XPAD_BUILTIN_LDD_BUDGET) {
+      break;
+    }
     if ((r = register_one(&swpro_ops, switch_info[i].vid, switch_info[i].pid, switch_info[i].name, &switch_lddreg[i])) != CELL_OK) {
       return(r);
     }
+    builtin_reg++;
   }
 
-  // register wired Xbox controller device types
-  for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
-    if ((r = register_one(&xpad_ops, xpad_info[i].vid, xpad_info[i].pid, xpad_info[i].name, &xpad_lddreg[i])) != CELL_OK) {
-      return(r);
-    }
-  }
-
-  // register wireless Xbox controller device types
-  for (i = 0; i < MAX_XPADW_DEV_NUM; i++) {
-    if ((r = register_one(&xpadw_ops, xpadw_info[i].vid, xpadw_info[i].pid, xpadw_info[i].name, &xpadw_lddreg[i])) != CELL_OK) {
-      return(r);
-    }
-  }
-
-  // register user-supplied device types
+  // 3. User-supplied device types & explicit xtype overrides
   for (i = 0; i < extra_count; i++) {
     if (extra_info[i].xtype == XTYPE_XBOX360W) {
       r = register_one(&xpadw_ops, extra_info[i].vid, extra_info[i].pid, extra_info[i].name, &extra_lddreg[i]);
@@ -4788,6 +5293,34 @@ static int32_t register_devices(void) {
     if (r != CELL_OK) {
       return(r);
     }
+  }
+
+  // 4. Wireless Xbox 360 receiver (previously starved past the LDD table cap)
+  for (i = 0; i < MAX_XPADW_DEV_NUM; i++) {
+    if (extra_override_xtype(xpadw_info[i].vid, xpadw_info[i].pid, NULL)) {
+      continue;
+    }
+    if (builtin_reg >= XPAD_BUILTIN_LDD_BUDGET) {
+      break;
+    }
+    if ((r = register_one(&xpadw_ops, xpadw_info[i].vid, xpadw_info[i].pid, xpadw_info[i].name, &xpadw_lddreg[i])) != CELL_OK) {
+      return(r);
+    }
+    builtin_reg++;
+  }
+
+  // 5. Top wired Xbox 360 / XInput controllers up to XPAD_BUILTIN_LDD_BUDGET
+  for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
+    if (extra_override_xtype(xpad_info[i].vid, xpad_info[i].pid, NULL)) {
+      continue;
+    }
+    if (builtin_reg >= XPAD_BUILTIN_LDD_BUDGET) {
+      break;
+    }
+    if ((r = register_one(&xpad_ops, xpad_info[i].vid, xpad_info[i].pid, xpad_info[i].name, &xpad_lddreg[i])) != CELL_OK) {
+      return(r);
+    }
+    builtin_reg++;
   }
   return(CELL_OK);
 }
@@ -4824,8 +5357,7 @@ static void sleep_interruptible_sec(int32_t seconds) {
 // the retry is a safety net for slow/cold boots where a single fixed delay
 // is not enough (up to ~30 s of extra grace here). Retry passes only touch
 // entries that have not registered yet.
-#define USB_INIT_RETRIES 10
-#define USB_INIT_RETRY_DELAY_SEC 3
+// USB_INIT_RETRIES and USB_INIT_RETRY_DELAY_SEC are defined in xpad_policy.h.
 
 static int32_t init_usb(void) {
   int32_t r, attempt;
@@ -4952,15 +5484,59 @@ static uint8_t s_rumble_test_ticks = 0;
 static void ui_on_rumble_changed(uint8_t enabled) {
   int32_t i;
   uint8_t val = enabled ? 220 : 0;
-  s_rumble_test_ticks = enabled ? 20 : 0; /* 200ms test pulse when enabled */
+  uint8_t any_pulse = 0;
   block(xpad_mutex);
   for (i = 0; i < MAX_UNIT_NUM; i++) {
     if (XPAD.units[i] != NULL && XPAD.units[i]->set_rumble != NULL) {
+      if (enabled && XPAD.units[i]->rumble_backoff_ticks > 0) {
+        continue;
+      }
       XPAD.units[i]->set_rumble(XPAD.units[i], val, val);
+      if (enabled) {
+        any_pulse = 1;
+      }
     }
   }
   unblock(xpad_mutex);
+  s_rumble_test_ticks = (enabled && any_pulse) ? 20 : 0; /* 200ms test pulse when enabled */
 }
+
+#if XPAD_AUTO_INJECT
+static uint8_t s_inject_create_failed = 0;
+
+static void ensure_inject_thread_started(void) {
+  if (inject_thread_id != (sys_ppu_thread_t)-1 || s_inject_create_failed ||
+      ps3mapi_disabled || stop_requested || !running) {
+    return;
+  }
+  g_inject_thread_exited = 0;
+  if (sys_ppu_thread_create(&inject_thread_id, inject_thread, 0ULL, 1000, XPAD_INJECT_STACK_SIZE,
+                            SYS_PPU_THREAD_CREATE_JOINABLE, INJECT_THREAD_NAME) != CELL_OK) {
+    inject_thread_id = (sys_ppu_thread_t)-1;
+    s_inject_create_failed = 1;
+    g_manual_spoof_req = 0;
+    g_auto_spoof_req = 0;
+    xlog("mem-spoof: thread create failed, DS3 memory spoofing disabled");
+  } else {
+    xlog("mem-spoof: inject_thread started");
+  }
+}
+
+static void reap_inject_thread_if_done(void) {
+  uint64_t exit_code = 0;
+  if (stop_requested || inject_thread_id == (sys_ppu_thread_t)-1 || !g_inject_thread_exited) {
+    return;
+  }
+  sys_ppu_thread_join(inject_thread_id, &exit_code);
+  inject_thread_id = (sys_ppu_thread_t)-1;
+  g_inject_thread_exited = 0;
+  xlog("mem-spoof: inject_thread exited (on-demand complete)");
+  if (s_pending_clear_stale) {
+    s_pending_clear_stale = 0;
+    clear_all_spoof_pid_tables();
+  }
+}
+#endif
 
 static void ui_on_notify(const char *msg) {
   char buf[204];
@@ -4993,12 +5569,15 @@ static void xpadd_thread(uint64_t arg) {
   // are visible. This delay alone is not a guarantee, though (a cold/slow
   // boot can need longer), so init_usb() additionally retries registration
   // while USBD reports not-initialized.
-  xlog("plugin thread started, waiting 10s for boot to settle");
-  sleep_interruptible_sec(10);
+  g_plugin_phase = XPAD_PHASE_BOOT_SETTLE;
+  xlog("plugin thread started, waiting 3s for boot to settle");
+  sleep_interruptible_sec(USB_BOOT_SETTLE_SEC);
   if (stop_requested) {
+    g_plugin_phase = XPAD_PHASE_STOPPED;
     sys_ppu_thread_exit(0);
   }
 
+  g_plugin_phase = XPAD_PHASE_USB_INIT;
   xlog("starting USB init");
   r = init_usb();
 
@@ -5017,6 +5596,7 @@ static void xpadd_thread(uint64_t arg) {
     }
     m = append_str(m, "), plugin inactive");
     show_msg(msg);
+    g_plugin_phase = XPAD_PHASE_STOPPED;
     sys_ppu_thread_exit(0);
   }
   show_msg((char *)"XPAD Loaded!");
@@ -5040,9 +5620,11 @@ static void xpadd_thread(uint64_t arg) {
     swpro_detach_all();
     btd_detach_all();
     shutdown_usb();
+    g_plugin_phase = XPAD_PHASE_STOPPED;
     sys_ppu_thread_exit(0);
   }
   running = 1;
+  g_plugin_phase = XPAD_PHASE_POLL_LOOP;
   {
     xmb_ui_callbacks_t ui_cb;
     ui_cb.on_conn_mode_changed = ui_on_conn_mode_changed;
@@ -5067,25 +5649,24 @@ static void xpadd_thread(uint64_t arg) {
   // priority: injection is a background convenience, input is not. If the
   // thread cannot be created, run without auto-injection rather than risk it.
   auto_inject_prx_enabled = (uint8_t)auto_inject_opted_in();
-  auto_spoof_enabled = (uint8_t)auto_spoof_opted_in();
   if (!auto_inject_prx_enabled) {
     xlog("auto-inject: PRX load disabled (no xpad_auto_inject.txt)");
   } else {
     xlog("auto-inject: PRX load enabled (opt-in file present)");
   }
-  if (!auto_spoof_enabled) {
-    xlog("DS3 spoof: manual mode (press Capture in-game; create xpad_auto_spoof.txt for auto-spoof)");
-  } else {
-    xlog("DS3 spoof: auto-spoof enabled (opt-in file present)");
-  }
-  if (sys_ppu_thread_create(&inject_thread_id, inject_thread, 0ULL, 1000, 0x8000,
-                            SYS_PPU_THREAD_CREATE_JOINABLE, INJECT_THREAD_NAME) != CELL_OK) {
-    inject_thread_id = (sys_ppu_thread_t)-1;
-    xlog("mem-spoof: thread create failed, DS3 memory spoofing disabled");
-  }
+  xlog("DS3 spoof: manual-only mode (hold Capture 1s or press Start+Select+R3 in-game)");
+  xlog("mem-spoof: inject_thread deferred (one-shot only)");
 #endif
+  uint8_t prev_any_unit = 1;
+  uint32_t pad_status_ticks = XPAD_PAD_STATUS_INTERVAL_TICKS - 1U;
+  static uint8_t s_was_overlay_open = 0;
   while (running) {
-    sys_timer_usleep(1000 * 10);
+    unit_deferred_io_t deferred[MAX_UNIT_NUM];
+    int32_t deferred_n = 0;
+    uint8_t any_unit = 0;
+    int32_t active_pads = 0;
+    uint8_t btn_pulse = 0;
+    sys_timer_usleep(xpad_poll_sleep_usec(prev_any_unit, (uint8_t)(btd_is_dongle_present() != 0)));
     {
       xpad_ui_config_t *uicfg = xmb_ui_get_config();
       if (uicfg != NULL && uicfg->conn_mode == XPAD_CONN_BLUETOOTH &&
@@ -5094,26 +5675,37 @@ static void xpadd_thread(uint64_t arg) {
       }
     }
     btd_poll_tick();
+    uint8_t bt_tx_idle = (uint8_t)(btd_is_dongle_present() ? btd_is_acl_tx_idle() : 0);
     block(xpad_mutex);
+    g_pad_btn_pulse = 0;
     for (i = 0; i < MAX_UNIT_NUM; i++) {
       if ((unit = XPAD.units[i]) != NULL) {
-        if (unit->rumble_err_backoff_ticks > 0) {
-          unit->rumble_err_backoff_ticks--;
+        any_unit = 1;
+        if (deferred_n < MAX_UNIT_NUM) {
+          unit_deferred_io_t *slot = &deferred[deferred_n];
+          unit_take_deferred_io(unit, slot);
+          if (slot->do_mac || slot->do_first || slot->do_in_err || slot->do_out_err) {
+            deferred_n++;
+          }
         }
-        unit_flush_deferred_io(unit);
+        if (unit->rumble_backoff_ticks > 0) {
+          unit->rumble_backoff_ticks--;
+        }
         if (unit->xtype == XTYPE_SWITCH_PRO) {
             process_swpro_init(unit);
-            if (unit->is_bt && unit->swpro_state == SWPRO_STATE_DONE) {
-              if (++unit->swpro_keepalive_timer >= 100) { /* Keepalive every 1.0 second */
-                unit->swpro_keepalive_timer = 0;
-                swpro_set_rumble(unit, unit->last_rumble_l, unit->last_rumble_r);
-              }
+            if (xpad_should_send_bt_keepalive((uint8_t)unit->is_bt,
+                                              (uint8_t)(unit->swpro_state == SWPRO_STATE_DONE),
+                                              bt_tx_idle, &unit->swpro_keepalive_timer)) {
+              swpro_set_rumble(unit, unit->last_rumble_l, unit->last_rumble_r);
             }
         }
         unit->read_input(unit, xpad_data);
       }
     }
-    check_pad_status();
+    active_pads = XPAD.n;
+    if (xpad_should_check_pad_status(active_pads, &pad_status_ticks)) {
+      check_pad_status();
+    }
     if (s_rumble_test_ticks > 0) {
       s_rumble_test_ticks--;
       if (s_rumble_test_ticks == 0) {
@@ -5130,7 +5722,11 @@ static void xpadd_thread(uint64_t arg) {
         }
       }
     }
+    btn_pulse = g_pad_btn_pulse;
     unblock(xpad_mutex);
+    for (i = 0; i < deferred_n; i++) {
+      unit_emit_deferred_io(&deferred[i]);
+    }
     if (g_cap_dbg_pending) {
       char cdbg[128], *cm = cdbg;
       uint8_t rpt = g_cap_dbg_rpt, cb0 = g_cap_dbg_b0, cb1 = g_cap_dbg_b1, cb2 = g_cap_dbg_b2;
@@ -5154,27 +5750,55 @@ static void xpadd_thread(uint64_t arg) {
       }
     }
     {
-      uint8_t any_unit = 0;
-      for (i = 0; i < MAX_UNIT_NUM; i++) {
-        if (XPAD.units[i] != NULL) {
-          any_unit = 1;
-          break;
-        }
-      }
-      if (!is_in_xmb() || !any_unit) {
-        if (xmb_ui_is_open()) {
+      uint8_t is_open = xmb_ui_is_open();
+      if (is_open) {
+        s_was_overlay_open = 1;
+        if (!any_unit || !is_in_xmb()) {
           xmb_ui_close();
+          s_was_overlay_open = 0;
+        } else {
+          xmb_ui_render_xmb();
         }
-      } else {
+      } else if (s_was_overlay_open) {
+        s_was_overlay_open = 0;
         xmb_ui_render_xmb();
       }
     }
 
     // forward rumble events from the game-process plugin to the USB pads
     // (route_rumble() takes xpad_mutex itself, so drain outside the lock)
-    drain_rumble_queue();
+    if (active_pads > 0) {
+      drain_rumble_queue();
+    }
+    prev_any_unit = any_unit;
 
 #if XPAD_AUTO_INJECT
+    reap_inject_thread_if_done();
+    {
+      uint8_t do_auto = (uint8_t)(auto_inject_prx_enabled != 0);
+      if (do_auto && !ps3mapi_disabled) {
+        uint64_t now_us = time_now_usec();
+        if (xpad_auto_oneshot_need_xmb_query(&s_auto_oneshot, 1, btn_pulse, now_us)) {
+          uint8_t clear_stale = 0;
+          if (xpad_auto_oneshot_update(&s_auto_oneshot, 1, is_in_xmb(), btn_pulse, now_us, &clear_stale)) {
+            g_auto_spoof_req = 1;
+          }
+          if (clear_stale) {
+            if (inject_thread_id == (sys_ppu_thread_t)-1) {
+              clear_all_spoof_pid_tables();
+            } else {
+              s_pending_clear_stale = 1;
+            }
+          }
+        }
+      } else {
+        uint8_t clear_stale = 0;
+        xpad_auto_oneshot_update(&s_auto_oneshot, 0, 1, 0, 0ULL, &clear_stale);
+      }
+      if (g_manual_spoof_req || g_auto_spoof_req) {
+        ensure_inject_thread_started();
+      }
+    }
     // watchdog the injection thread: if a load_module call has been in flight
     // far longer than any healthy call takes, it is hung in the kernel. Input
     // (this thread) is unaffected; log the breadcrumb once so the debug log
@@ -5195,24 +5819,41 @@ static void xpadd_thread(uint64_t arg) {
   btd_detach_all();
   shutdown_usb();
   g_active_game_pid = 0;
+  g_plugin_phase = XPAD_PHASE_STOPPED;
   sys_ppu_thread_exit(0);
 }
 
 int xpadd_start(uint64_t arg) {
-  sys_ppu_thread_create(&thread_id, xpadd_thread, 0ULL, -0x1d8, 0x8000, SYS_PPU_THREAD_CREATE_JOINABLE, THREAD_NAME);
-  _sys_ppu_thread_exit(0);
+  int32_t r;
+  (void)arg;
+  r = sys_ppu_thread_create(&thread_id, xpadd_thread, 0ULL, -0x1d8,
+                            XPAD_POLL_STACK_SIZE, SYS_PPU_THREAD_CREATE_JOINABLE,
+                            THREAD_NAME);
+  if (r != CELL_OK) {
+    thread_id = (sys_ppu_thread_t)-1;
+    _sys_ppu_thread_exit(SYS_PRX_NO_RESIDENT);
+    return(SYS_PRX_NO_RESIDENT);
+  }
+  _sys_ppu_thread_exit(SYS_PRX_RESIDENT);
   return(SYS_PRX_RESIDENT);
 }
 
 static void xpadd_stop_thread(uint64_t arg) {
   uint64_t exit_code = 0;
+  uint8_t phase = g_plugin_phase;
 #if XPAD_AUTO_INJECT
   int32_t i;
 #endif
 
+  (void)arg;
+  xlog(xpad_phase_unload_msg(phase));
   stop_requested = 1;
   running = 0;
   sys_timer_usleep(500000);
+  if (thread_id != (sys_ppu_thread_t)-1) {
+    sys_ppu_thread_join(thread_id, &exit_code);
+    thread_id = (sys_ppu_thread_t)-1;
+  }
 #if XPAD_AUTO_INJECT
   if (inject_thread_id != (sys_ppu_thread_t)-1) {
     // the injection thread sees running == 0 on its next 2 s wake and exits.
@@ -5235,9 +5876,6 @@ static void xpadd_stop_thread(uint64_t arg) {
     inject_thread_id = (sys_ppu_thread_t)-1;
   }
 #endif
-  if (thread_id != (sys_ppu_thread_t)-1) {
-    sys_ppu_thread_join(thread_id, &exit_code);
-  }
   show_msg((char *)"XPAD Unloaded!");
   g_active_game_pid = 0;
   if (log_ok) {
@@ -5251,7 +5889,11 @@ int xpadd_stop(void) {
   sys_ppu_thread_t t;
   uint64_t exit_code = 0;
 
-  sys_ppu_thread_create(&t, xpadd_stop_thread, 0ULL, 0, 0x8000, SYS_PPU_THREAD_CREATE_JOINABLE, STOP_THREAD_NAME);
+  if (sys_ppu_thread_create(&t, xpadd_stop_thread, 0ULL, 0, XPAD_STOP_STACK_SIZE,
+                            SYS_PPU_THREAD_CREATE_JOINABLE, STOP_THREAD_NAME) != CELL_OK) {
+    _sys_ppu_thread_exit(SYS_PRX_STOP_ERROR);
+    return(SYS_PRX_STOP_ERROR);
+  }
   sys_ppu_thread_join(t, &exit_code);
   if (exit_code != 0) {
     _sys_ppu_thread_exit(SYS_PRX_STOP_ERROR);

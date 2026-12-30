@@ -28,6 +28,7 @@
 #include <sys/timer.h>
 #include <cell/pad.h>
 #include "../src/xpad_rumble.h"
+#include "../src/xpad_policy.h"
 
 SYS_MODULE_INFO(xpad_game, 0, 1, 0);
 SYS_MODULE_START(xpad_game_start);
@@ -185,10 +186,17 @@ static pad_hook_t g_getInfo2_hook;
 static pad_hook_t g_getDataExtra_hook;
 static volatile int32_t g_hook_in_flight = 0;
 
+static int32_t is_likely_valid_opd(const uint32_t *opd) {
+  if (opd == NULL) {
+    return 0;
+  }
+  return xpad_is_likely_valid_opd_vals((uintptr_t)opd, opd[0], opd[1]);
+}
+
 // Resolve a target function pointer to its real module OPD {entry, toc}.
 // In a PS3 PRX linked against *_stub, taking &imported_func yields the address
 // of its .sceStub.text stub rather than an OPD:
-//   Pattern A: li r12, lo15 (0x3980xxxx, bit 15 == 0) / oris r12, r12, seg@h / lwz r12, disp(r12)
+//   Pattern A: li r12, lo16 (0x3980xxxx) / oris r12, r12, seg@h / lwz r12, disp(r12)
 //   Pattern B: lis r12, hi16 (0x3D80xxxx) / ori r12, r12, lo16 / lwz r12, disp(r12)
 // which loads the resolved module OPD pointer from .data.sceFStub.
 // Returns NULL (fail-closed) if the pointer is NULL, unrecognized, or unresolved.
@@ -198,13 +206,14 @@ static uint32_t *resolve_target_opd(void *target_func) {
   uint32_t stub_entry_addr;
   uint32_t *opd;
 
-  if (p == NULL) {
+  if (p == NULL || ((uintptr_t)p & 3u) != 0 ||
+      (uintptr_t)p < 0x00010000u || (uintptr_t)p > 0x7FFFFFF0u) {
     return NULL;
   }
-  if ((p[0] & 0xFFFF8000u) == 0x39800000u &&
+  if ((p[0] & 0xFFFF0000u) == 0x39800000u &&
       (p[1] & 0xFFFF0000u) == 0x658C0000u &&
       (p[2] & 0xFFFF0000u) == 0x818C0000u) {
-    r12 = p[0] & 0x7FFFu;
+    r12 = (uint32_t)(int32_t)(int16_t)(p[0] & 0xFFFFu);
     r12 |= ((uint32_t)(p[1] & 0xFFFFu)) << 16;
   } else if ((p[0] & 0xFFFF0000u) == 0x3D800000u &&
              (p[1] & 0xFFFF0000u) == 0x618C0000u &&
@@ -215,11 +224,12 @@ static uint32_t *resolve_target_opd(void *target_func) {
   }
 
   stub_entry_addr = r12 + (uint32_t)(int32_t)(int16_t)(p[2] & 0xFFFFu);
-  if (stub_entry_addr == 0) {
+  if (stub_entry_addr < 0x00010000u || stub_entry_addr > 0x7FFFFFF0u ||
+      (stub_entry_addr & 3u) != 0) {
     return NULL;
   }
   opd = *(uint32_t **)(uintptr_t)stub_entry_addr;
-  if (opd == NULL || opd == p) {
+  if (opd == p || !is_likely_valid_opd(opd)) {
     return NULL;
   }
   return opd;
@@ -241,17 +251,10 @@ static int32_t g_started = 0;
 // Detect whether mem_spoof_process() in xpad.sprx already redirected this OPD
 // to one of our EBOOT .text cave stubs so we never double-hook or clobber it.
 static int32_t is_mem_spoof_stub(uint32_t entry) {
-  const uint32_t *p;
-  if (entry < 0x00010000u || entry >= 0x80000000u || (entry & 3u) != 0) {
+  if (!xpad_is_mem_spoof_stub_addr_valid(entry)) {
     return 0;
   }
-  p = (const uint32_t *)(uintptr_t)entry;
-  if (p[0] == 0x7C0802A6u && p[1] == 0xF821FF81u &&
-      p[2] == 0xF8010090u && p[3] == 0xFBE10078u &&
-      (p[4] == 0x7C7F1B78u || p[4] == 0x7C9F2378u)) {
-    return 1;
-  }
-  return 0;
+  return xpad_is_mem_spoof_stub_insns6((const uint32_t *)(uintptr_t)entry);
 }
 
 // Install a PPC64 OPD detour. Returns 0 on success, -1 on failure.
@@ -268,13 +271,11 @@ static int32_t install_pad_hook(pad_hook_t *h, void *target_func, void *hook_fun
 
   tgt_opd  = resolve_target_opd(target_func);
   hook_opd = (uint32_t *)hook_func;
-  if (tgt_opd == NULL || hook_opd == NULL) {
+  if (!is_likely_valid_opd(tgt_opd) || !is_likely_valid_opd(hook_opd)) {
     return -1;
   }
-  if ((uint32_t)(uintptr_t)tgt_opd < 0x00010000u || (uint32_t)(uintptr_t)tgt_opd >= 0x80000000u) {
-    return -1;
-  }
-  if (tgt_opd[0] == 0 || tgt_opd[1] == 0 || hook_opd[0] == 0 || hook_opd[1] == 0) {
+  // Never double-hook ourselves
+  if (tgt_opd[0] == hook_opd[0] && tgt_opd[1] == hook_opd[1]) {
     return -1;
   }
   if (skip_if_spoofed && is_mem_spoof_stub(tgt_opd[0])) {

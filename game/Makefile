@@ -43,8 +43,8 @@ all:
 	$(MAKE) $(PPU_OBJS_DEPENDS)
 	$(PPU_PRX_STRIP) $(PPU_PRX_STRIPFLAGS) $(PPU_PRX_TARGET)
 	scetool -0 SELF -1 TRUE -s FALSE -2 0A -3 1070000052000001 -4 01000002 -5 APP -6 0003004000000000 -A 0001000000000000 -e $(PPU_PRX_TARGET) $(PPU_SPRX_TARGET)
-	@scetool -i $(PPU_SPRX_TARGET) | grep -q "Encrypted.*YES" || (echo "ERROR: $(PPU_SPRX_TARGET) is not encrypted/signed!" >&2; rm -f $(PPU_SPRX_TARGET); exit 1)
+	@scetool -i $(PPU_SPRX_TARGET) | grep -q "Signature status: OK" || (echo "ERROR: $(PPU_SPRX_TARGET) is not encrypted/signed!" >&2; rm -f $(PPU_SPRX_TARGET); exit 1)
 
-xpad_game.o: ../src/xpad_rumble.h
+xpad_game.o: ../src/xpad_rumble.h ../src/xpad_policy.h
 
 include $(CELL_MK_DIR)/sdk.target.mk
